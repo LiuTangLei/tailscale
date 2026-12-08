@@ -6,12 +6,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"slices"
@@ -21,11 +24,13 @@ import (
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apiserver/pkg/storage/names"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -34,6 +39,9 @@ import (
 	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler"
+	"tailscale.com/k8s-operator/reconciler/staticendpoints"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/net/netutil"
@@ -168,6 +176,19 @@ type tailscaleSTSConfig struct {
 
 	// Tailnet specifies the Tailnet resource to use for producing auth keys.
 	Tailnet string
+
+	// Fields set by Provision when the proxy's ProxyClass configures static
+	// endpoints (only supported for Connector proxies).
+
+	// svcToNodePorts maps the name of each replica's static endpoints
+	// NodePort Service to its allocated NodePort.
+	svcToNodePorts map[string]uint16
+	// tailscaledPort is the port tailscaled should listen on, the target
+	// port shared by all the static endpoints NodePort Services.
+	tailscaledPort *uint16
+	// staticEndpointsPerReplica maps replica ordinals to the static
+	// endpoints advertised in their tailscaled config.
+	staticEndpointsPerReplica map[int32][]netip.AddrPort
 }
 
 type connector struct {
@@ -229,6 +250,12 @@ func (r *tailscaleSTSReconciler) Provision(ctx context.Context, logger *zap.Suga
 	}
 	sts.ProxyClass = proxyClass
 
+	if sts.proxyType == proxyTypeConnector {
+		if err := r.reconcileStaticEndpoints(ctx, sts, hsvc); err != nil {
+			return nil, fmt.Errorf("failed to reconcile static endpoints: %w", err)
+		}
+	}
+
 	tsClient, err := r.clients.For(sts.Tailnet)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get tailscale client: %w", err)
@@ -237,6 +264,15 @@ func (r *tailscaleSTSReconciler) Provision(ctx context.Context, logger *zap.Suga
 	secretNames, err := r.provisionSecrets(ctx, tsClient, sts, hsvc, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create or get API key secret: %w", err)
+	}
+
+	if err = tailscaled.EnsureRBAC(ctx, r.Client, tailscaled.RBACOptions{
+		Name:        hsvc.Name,
+		Namespace:   r.operatorNamespace,
+		Labels:      sts.ChildResourceLabels,
+		SecretNames: secretNames,
+	}); err != nil {
+		return nil, fmt.Errorf("failed to reconcile RBAC: %w", err)
 	}
 
 	_, err = r.reconcileSTS(ctx, logger, sts, hsvc, secretNames)
@@ -253,6 +289,99 @@ func (r *tailscaleSTSReconciler) Provision(ctx context.Context, logger *zap.Suga
 		return nil, fmt.Errorf("failed to ensure metrics resources: %w", err)
 	}
 	return hsvc, nil
+}
+
+// reconcileStaticEndpoints provisions a static endpoints NodePort Service for
+// each replica of the proxy when its ProxyClass configures static endpoints,
+// and deletes the NodePort Services when it does not (or when the replica
+// count shrinks). The allocated ports are stored on the config for
+// provisionSecrets and reconcileSTS to consume.
+func (r *tailscaleSTSReconciler) reconcileStaticEndpoints(ctx context.Context, sts *tailscaleSTSConfig, hsvc *corev1.Service) error {
+	if sts.ProxyClass == nil || sts.ProxyClass.Spec.StaticEndpoints == nil {
+		// The ProxyClass may have been switched away from one that
+		// configured static endpoints, so delete any dangling NodePort
+		// Services.
+		return deleteStaticEndpointsServices(ctx, r.Client, r.operatorNamespace, sts.proxyType, sts.ParentResourceName, 0)
+	}
+
+	var err error
+	sts.svcToNodePorts, sts.tailscaledPort, err = staticendpoints.EnsureNodePortServices(ctx, r.Client, staticendpoints.Config{
+		Namespace:      r.operatorNamespace,
+		ParentType:     sts.proxyType,
+		ParentName:     sts.ParentResourceName,
+		ProxyClassName: sts.ProxyClass.Name,
+		Replicas:       sts.Replicas,
+		PortRanges:     sts.ProxyClass.Spec.StaticEndpoints.NodePort.Ports,
+		MakeService: func(ordinal int32, name string) *corev1.Service {
+			return nodePortService(sts, hsvc, ordinal, name, r.operatorNamespace)
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("error provisioning NodePort Services for static endpoints: %w", err)
+	}
+
+	// Delete NodePort Services of replicas that no longer exist after a
+	// scale down.
+	return deleteStaticEndpointsServices(ctx, r.Client, r.operatorNamespace, sts.proxyType, sts.ParentResourceName, sts.Replicas)
+}
+
+// nodePortService returns the base definition of the static endpoints
+// NodePort Service for the given replica of the proxy's StatefulSet. Unlike
+// most child resources its labels do not carry parent-resource-ns: the
+// headless Service is looked up by the full child resource label set, so the
+// NodePort Services must not match it.
+func nodePortService(sts *tailscaleSTSConfig, hsvc *corev1.Service, ordinal int32, name, namespace string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    reconciler.Labels(sts.proxyType, sts.ParentResourceName, ""),
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeNodePort,
+			Ports: []corev1.ServicePort{
+				{
+					Name:     staticEndpointPortName,
+					Protocol: corev1.ProtocolUDP,
+				},
+			},
+			// The StatefulSet is named after the headless Service, so
+			// each replica's Pod is named <headless Service name>-<ordinal>.
+			Selector: map[string]string{
+				appsv1.StatefulSetPodNameLabel: fmt.Sprintf("%s-%d", hsvc.Name, ordinal),
+			},
+		},
+	}
+}
+
+// deleteStaticEndpointsServices deletes the static endpoints NodePort
+// Services of the parent resource's replicas with ordinals >= keepReplicas.
+// Passing 0 deletes all of them.
+func deleteStaticEndpointsServices(ctx context.Context, c client.Client, namespace, proxyType, parentName string, keepReplicas int32) error {
+	svcs := new(corev1.ServiceList)
+	if err := c.List(ctx, svcs, client.InNamespace(namespace), client.MatchingLabels(reconciler.Labels(proxyType, parentName, ""))); err != nil {
+		return fmt.Errorf("error listing static endpoints Services: %w", err)
+	}
+
+	for _, svc := range svcs.Items {
+		// The headless Service shares the same labels, so only consider
+		// NodePort Services.
+		if svc.Spec.Type != corev1.ServiceTypeNodePort {
+			continue
+		}
+		var ordinal int32
+		if _, err := fmt.Sscanf(svc.Name, parentName+"-%d-nodeport", &ordinal); err != nil {
+			continue
+		}
+		if ordinal < keepReplicas {
+			continue
+		}
+		if err := c.Delete(ctx, &svc); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("error deleting static endpoints Service %q: %w", svc.Name, err)
+		}
+	}
+
+	return nil
 }
 
 // Cleanup removes all resources associated that were created by Provision with
@@ -298,34 +427,50 @@ func (r *tailscaleSTSReconciler) Cleanup(ctx context.Context, tailnet string, lo
 		return false, nil
 	}
 
-	devices, err := r.DeviceInfo(ctx, labels, logger)
+	devices, err := r.allDeviceInfo(ctx, labels, logger)
 	if err != nil {
 		return false, fmt.Errorf("getting device info: %w", err)
 	}
 
 	for _, dev := range devices {
-		if dev.id != "" {
-			logger.Debugf("deleting device %s from control", string(dev.id))
-			err = tsClient.Devices().Delete(ctx, string(dev.id))
-			switch {
-			case tailscale.IsNotFound(err):
-				logger.Debugf("device %s not found, likely because it has already been deleted from control", string(dev.id))
-			case err != nil:
-				return false, fmt.Errorf("deleting device: %w", err)
+		if dev.id == "" {
+			if err = tailscaled.EnsureUnreportedDeviceDeleted(ctx, tsClient, logger, dev.stateSecret); err != nil {
+				return false, err
 			}
-
-			logger.Debugf("device %s deleted from control", string(dev.id))
+			continue
 		}
+
+		logger.Debugf("deleting device %s from control", string(dev.id))
+		err = tsClient.Devices().Delete(ctx, string(dev.id))
+		switch {
+		case tailscale.IsNotFound(err):
+			logger.Debugf("device %s not found, likely because it has already been deleted from control", string(dev.id))
+		case err != nil:
+			return false, fmt.Errorf("deleting device: %w", err)
+		}
+
+		logger.Debugf("device %s deleted from control", string(dev.id))
 	}
 
 	resourceTypes := []client.Object{
 		&corev1.Service{},
 		&corev1.Secret{},
+		&corev1.ServiceAccount{},
+		&rbacv1.Role{},
+		&rbacv1.RoleBinding{},
 	}
 
 	for _, resourceType := range resourceTypes {
 		if err = r.DeleteAllOf(ctx, resourceType, client.InNamespace(r.operatorNamespace), client.MatchingLabels(labels)); err != nil {
 			return false, err
+		}
+	}
+
+	if typ == proxyTypeConnector {
+		// Static endpoints NodePort Services carry a reduced label set, so
+		// they are not caught by the deletes above.
+		if err := deleteStaticEndpointsServices(ctx, r.Client, r.operatorNamespace, typ, labels[LabelParentName], 0); err != nil {
+			return false, fmt.Errorf("error deleting static endpoints Services: %w", err)
 		}
 	}
 
@@ -440,7 +585,22 @@ func (r *tailscaleSTSReconciler) provisionSecrets(ctx context.Context, tsClient 
 			}
 		}
 
-		configs, err := tailscaledConfig(stsC, tsClient.LoginURL(), authKey, orig, hostname)
+		var staticEndpoints []netip.AddrPort
+		if len(stsC.svcToNodePorts) > 0 {
+			nodePortSvcName := staticendpoints.NodePortServiceName(stsC.ParentResourceName, i)
+			port, ok := stsC.svcToNodePorts[nodePortSvcName]
+			if !ok {
+				return nil, fmt.Errorf("could not find configured NodePort for replica %d", i)
+			}
+
+			staticEndpoints, err = staticendpoints.FindEndpoints(ctx, r.Client, staticEndpointsFromConfigSecret(orig, logger), stsC.ProxyClass, port, logger)
+			if err != nil {
+				return nil, fmt.Errorf("could not find static endpoints for replica %d: %w", i, err)
+			}
+			mak.Set(&stsC.staticEndpointsPerReplica, i, staticEndpoints)
+		}
+
+		configs, err := tailscaledConfig(stsC, tsClient.LoginURL(), authKey, orig, hostname, staticEndpoints)
 		if err != nil {
 			return nil, fmt.Errorf("error creating tailscaled config: %w", err)
 		}
@@ -511,6 +671,8 @@ func (r *tailscaleSTSReconciler) provisionSecrets(ctx context.Context, tsClient 
 			if err = tsClient.Devices().Delete(ctx, string(dev.id)); err != nil && !tailscale.IsNotFound(err) {
 				return nil, err
 			}
+		} else if err = tailscaled.EnsureUnreportedDeviceDeleted(ctx, tsClient, logger, &secret); err != nil {
+			return nil, err
 		}
 
 		if err = r.Delete(ctx, &secret); err != nil {
@@ -538,6 +700,17 @@ func sanitizeConfig(c ipn.ConfigVAlpha) ipn.ConfigVAlpha {
 // Pod to ensure that it is the currently running Pod that set the capver. If the Pod or the Secret does not exist, the
 // returned capver is -1. Either of device ID, hostname and IPs can be empty string if not found in the Secret.
 func (r *tailscaleSTSReconciler) DeviceInfo(ctx context.Context, childLabels map[string]string, logger *zap.SugaredLogger) ([]*device, error) {
+	devices, err := r.allDeviceInfo(ctx, childLabels, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(devices, func(d *device) bool { return d.id == "" }), nil
+}
+
+// allDeviceInfo is like [tailscaleSTSReconciler.DeviceInfo], but also returns devices that have not reported their
+// device ID yet, with only their state Secret and ordinal set.
+func (r *tailscaleSTSReconciler) allDeviceInfo(ctx context.Context, childLabels map[string]string, logger *zap.SugaredLogger) ([]*device, error) {
 	var secrets corev1.SecretList
 	if err := r.List(ctx, &secrets, client.InNamespace(r.operatorNamespace), client.MatchingLabels(childLabels)); err != nil {
 		return nil, err
@@ -580,14 +753,20 @@ type device struct {
 	// when the device has been configured to serve traffic on it via 'tailscale serve'.
 	ingressDNSName string
 	capver         tailcfg.CapabilityVersion
+	// ordinal is the replica ordinal parsed from the state Secret's name,
+	// or -1 if it could not be parsed.
+	ordinal int32
+	// stateSecret is set when id is not: the proxy has not reported its
+	// device ID yet, but may already have registered with control.
+	stateSecret *corev1.Secret
 }
 
 func deviceInfo(sec *corev1.Secret, podUID string, log *zap.SugaredLogger) (dev *device, err error) {
 	id := tailcfg.StableNodeID(sec.Data[kubetypes.KeyDeviceID])
 	if id == "" {
-		return dev, nil
+		return &device{stateSecret: sec, ordinal: ordinalFromName(sec.Name)}, nil
 	}
-	dev = &device{id: id}
+	dev = &device{id: id, ordinal: ordinalFromName(sec.Name)}
 	// Kubernetes chokes on well-formed FQDNs with the trailing dot, so we have
 	// to remove it.
 	dev.hostname = strings.TrimSuffix(string(sec.Data[kubetypes.KeyDeviceFQDN]), ".")
@@ -618,6 +797,22 @@ func deviceInfo(sec *corev1.Secret, podUID string, log *zap.SugaredLogger) (dev 
 		dev.ips = ips
 	}
 	return dev, nil
+}
+
+// ordinalFromName returns the replica ordinal from the name of a resource
+// created per replica of a StatefulSet, such as a Pod or state Secret named
+// <StatefulSet name>-<ordinal>. It returns -1 if the name does not end in an
+// ordinal.
+func ordinalFromName(name string) int32 {
+	idx := strings.LastIndex(name, "-")
+	if idx < 0 {
+		return -1
+	}
+	ordinal, err := strconv.ParseInt(name[idx+1:], 10, 32)
+	if err != nil {
+		return -1
+	}
+	return int32(ordinal)
 }
 
 func newAuthKey(ctx context.Context, client tsclient.Client, tags []string) (string, error) {
@@ -659,6 +854,7 @@ func (r *tailscaleSTSReconciler) reconcileSTS(ctx context.Context, logger *zap.S
 		}
 	}
 	pod := &ss.Spec.Template
+	pod.Spec.ServiceAccountName = headlessSvc.Name
 	container := &pod.Spec.Containers[0]
 	container.Image = r.proxyImage
 	ss.ObjectMeta = metav1.ObjectMeta{
@@ -705,6 +901,15 @@ func (r *tailscaleSTSReconciler) reconcileSTS(ctx context.Context, logger *zap.S
 			Value: "true",
 		},
 	)
+
+	if sts.tailscaledPort != nil {
+		// tailscaled must listen on the target port of the static endpoints
+		// NodePort Services.
+		container.Env = append(container.Env, corev1.EnvVar{
+			Name:  "PORT",
+			Value: strconv.Itoa(int(*sts.tailscaledPort)),
+		})
+	}
 
 	if sts.ForwardClusterTrafficViaL7IngressProxy {
 		container.Env = append(container.Env,
@@ -1072,9 +1277,114 @@ func isMainContainer(c *corev1.Container) bool {
 	return c.Name == mainContainerName
 }
 
+// applyHealthzProbes attaches liveness and readiness probes against the proxy's
+// /livez and /readyz endpoints to the main container, and enables those
+// endpoints via TS_ENABLE_HEALTH_CHECK. Each probe is off unless the ProxyClass
+// sets it. pc may be nil. It is a no-op if neither probe is set, or if the
+// container's env leaves the endpoints unreachable, see [healthzPort]. If
+// k8sProxy is set, the container runs k8s-proxy, which serves the endpoints on
+// defaultLocalAddrPort from its config file and ignores the env.
+func applyHealthzProbes(pc *tsapi.ProxyClass, ss *appsv1.StatefulSet, k8sProxy bool) {
+	var liveness, readiness *tsapi.Probe
+	if pc != nil && pc.Spec.StatefulSet != nil && pc.Spec.StatefulSet.Pod != nil && pc.Spec.StatefulSet.Pod.TailscaleContainer != nil {
+		liveness = pc.Spec.StatefulSet.Pod.TailscaleContainer.LivenessProbe
+		readiness = pc.Spec.StatefulSet.Pod.TailscaleContainer.ReadinessProbe
+	}
+	if liveness == nil && readiness == nil {
+		return
+	}
+
+	for i, c := range ss.Spec.Template.Spec.Containers {
+		if !isMainContainer(&c) {
+			continue
+		}
+		port := defaultLocalAddrPort
+		if !k8sProxy {
+			var ok bool
+			if port, ok = healthzPort(c.Env); !ok {
+				return
+			}
+			if _, ok := lookupEnv(c.Env, "TS_ENABLE_HEALTH_CHECK"); !ok {
+				ss.Spec.Template.Spec.Containers[i].Env = append(ss.Spec.Template.Spec.Containers[i].Env,
+					corev1.EnvVar{Name: "TS_ENABLE_HEALTH_CHECK", Value: "true"})
+			}
+		}
+		if liveness != nil {
+			// Longer than for readiness, as a restart drops the traffic a slow tailscaled still carries.
+			ss.Spec.Template.Spec.Containers[i].LivenessProbe = httpProbe("/livez", port, liveness, 5)
+		}
+		if readiness != nil {
+			ss.Spec.Template.Spec.Containers[i].ReadinessProbe = httpProbe("/readyz", port, readiness, 1)
+		}
+		break
+	}
+}
+
+// healthzPort returns the port the main container serves /livez and /readyz
+// on given its env. It returns false if the env turns the endpoints off, or
+// binds them where the kubelet can't reach them, as probes would then restart
+// a healthy proxy.
+func healthzPort(env []corev1.EnvVar) (int, bool) {
+	if _, ok := lookupEnv(env, "TS_HEALTHCHECK_ADDR_PORT"); ok {
+		// containerboot refuses to start with both this and TS_ENABLE_HEALTH_CHECK.
+		return 0, false
+	}
+	if v, ok := lookupEnv(env, "TS_ENABLE_HEALTH_CHECK"); ok {
+		if on, err := strconv.ParseBool(v); err != nil || !on {
+			return 0, false
+		}
+	}
+	v, ok := lookupEnv(env, envVarTSLocalAddrPort)
+	if !ok {
+		return defaultLocalAddrPort, true
+	}
+	// The host may be an env var reference such as $(POD_IP).
+	host, port, err := net.SplitHostPort(v)
+	if err != nil {
+		return 0, false
+	}
+	if ip, err := netip.ParseAddr(host); host == "localhost" || err == nil && ip.IsLoopback() {
+		return 0, false
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
+		return 0, false
+	}
+	return int(p), true
+}
+
+// lookupEnv returns the value of the last env var in env called name, as
+// Kubernetes uses the last of any duplicates.
+func lookupEnv(env []corev1.EnvVar, name string) (string, bool) {
+	for _, e := range slices.Backward(env) {
+		if e.Name == name {
+			return e.Value, true
+		}
+	}
+	return "", false
+}
+
+// httpProbe builds an httpGet probe against path on port, using timeout and the
+// Kubernetes defaults for unset timing fields.
+func httpProbe(path string, port int, p *tsapi.Probe, timeout int32) *corev1.Probe {
+	return &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: path,
+				Port: intstr.FromInt(port),
+			},
+		},
+		InitialDelaySeconds: p.InitialDelaySeconds,
+		PeriodSeconds:       cmp.Or(p.PeriodSeconds, 10),
+		TimeoutSeconds:      cmp.Or(p.TimeoutSeconds, timeout),
+		FailureThreshold:    cmp.Or(p.FailureThreshold, 3),
+		SuccessThreshold:    1,
+	}
+}
+
 // tailscaledConfig takes a proxy config, a newly generated auth key if generated and a Secret with the previous proxy
 // state and auth key and returns tailscaled config files for currently supported proxy versions.
-func tailscaledConfig(stsC *tailscaleSTSConfig, loginUrl string, newAuthkey string, oldSecret *corev1.Secret, hostname string) (tailscaledConfigs, error) {
+func tailscaledConfig(stsC *tailscaleSTSConfig, loginUrl string, newAuthkey string, oldSecret *corev1.Secret, hostname string, staticEndpoints []netip.AddrPort) (tailscaledConfigs, error) {
 	conf := &ipn.ConfigVAlpha{
 		Version:             "alpha0",
 		AcceptDNS:           "false",
@@ -1118,12 +1428,36 @@ func tailscaledConfig(stsC *tailscaleSTSConfig, loginUrl string, newAuthkey stri
 	}
 
 	capVerConfigs := make(map[tailcfg.CapabilityVersion]ipn.ConfigVAlpha)
+	// StaticEndpoints are only understood by clients of capver 102 and newer,
+	// and the config file is parsed strictly, so only include them in the
+	// capver 107 config. Older clients simply won't advertise them.
+	conf.StaticEndpoints = staticEndpoints
 	capVerConfigs[107] = *conf
 
-	// AppConnector config option is only understood by clients of capver 107 and newer.
+	// AppConnector and StaticEndpoints config options are only understood by
+	// clients of capver 107 and 102 (respectively) and newer.
 	conf.AppConnector = nil
+	conf.StaticEndpoints = nil
 	capVerConfigs[95] = *conf
 	return capVerConfigs, nil
+}
+
+// staticEndpointsFromConfigSecret returns the static endpoints previously
+// written to the proxy's tailscaled config Secret, if any.
+func staticEndpointsFromConfigSecret(secret *corev1.Secret, logger *zap.SugaredLogger) []netip.AddrPort {
+	if secret == nil {
+		return nil
+	}
+	conf, err := latestConfigFromSecret(secret)
+	if err != nil {
+		logger.Debugf("failed to unmarshal tailscaled config from secret %q: %v", secret.Name, err)
+		return nil
+	}
+	if conf == nil {
+		logger.Debugf("failed to get tailscaled config from secret %q: empty data", secret.Name)
+		return nil
+	}
+	return conf.StaticEndpoints
 }
 
 // latestConfigFromSecret returns the ipn.ConfigVAlpha with the highest capver
@@ -1309,7 +1643,25 @@ func nameForService(svc *corev1.Service) string {
 	if h, ok := svc.Annotations[AnnotationHostname]; ok {
 		return h
 	}
-	return svc.Namespace + "-" + svc.Name
+	name := svc.Namespace + "-" + svc.Name
+	if isEgressService(svc) {
+		// The hostname of an egress proxy is not user facing, so instead of
+		// failing validation, shorten a default that is longer than a DNS
+		// label allows. Defaults that already fit are unchanged.
+		return tsoperator.TruncateWithHash(name)
+	}
+	return name
+}
+
+// isEgressService reports whether svc exposes a tailnet target to the cluster.
+func isEgressService(svc *corev1.Service) bool {
+	return tailnetTargetAnnotation(svc) != "" || svc.Annotations[AnnotationTailnetTargetFQDN] != ""
+}
+
+// markedForDeletion reports whether obj has a deletion timestamp, i.e. the API server is waiting on finalizers
+// before it can garbage collect it.
+func markedForDeletion(obj metav1.Object) bool {
+	return !obj.GetDeletionTimestamp().IsZero()
 }
 
 // proxyClassForObject returns the proxy class for the given object. If the

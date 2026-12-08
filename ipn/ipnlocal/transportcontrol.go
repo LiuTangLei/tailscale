@@ -175,7 +175,7 @@ func (b *LocalBackend) ConfigureTransport(ctx context.Context, req ipn.Transport
 		if err := pk.UnmarshalText([]byte(value)); err != nil {
 			return s, errors.New("invalid peer node public key")
 		}
-		if _, ok := b.currentNode().PeerAllowedIPs(pk); !ok {
+		if _, ok := b.currentNode().PeerWGConfig(pk); !ok {
 			return s, errors.New("identity card must belong to a currently authorized and routable tailnet peer")
 		}
 	}

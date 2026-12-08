@@ -98,7 +98,7 @@ type Status struct {
 // TKAKey describes a key trusted by tailnet lock.
 type TKAKey struct {
 	Kind     string
-	Key      key.NLPublic
+	Key      key.TLPublic
 	Metadata map[string]string
 	Votes    uint
 }
@@ -126,7 +126,7 @@ type TailnetLockStatus struct {
 
 	// PublicKey describes the node's tailnet-lock public key.
 	// It may be zero if the node has not logged in.
-	PublicKey key.NLPublic
+	PublicKey key.TLPublic
 
 	// NodeKey describes the node's current node-key. This field is not
 	// populated if the node is not operating (i.e. waiting for a login).
@@ -239,6 +239,19 @@ type PeerStatusLite struct {
 	SessionState           uint8     `json:",omitempty"`
 }
 
+// The authenticated session protocols reported in [PeerStatus.Protocol].
+const (
+	// ProtocolWireGuardV1 is WireGuard with the Noise IKpsk2 handshake.
+	ProtocolWireGuardV1 = "wg-v1"
+	// ProtocolWireGuardV1TSPQHybridV1 is WireGuard with the hybrid
+	// post-quantum Noise IKhfs+psk2 handshake using ML-KEM-768.
+	ProtocolWireGuardV1TSPQHybridV1 = "wg-v1-ts-pqh-v1"
+	// ProtocolQUICIP is native IP carried over an authenticated QUIC session.
+	ProtocolQUICIP = "quic-ip"
+	// ProtocolHTTP3IP is native IP carried over an authenticated HTTP/3 tunnel.
+	ProtocolHTTP3IP = "http3-ip"
+)
+
 // PeerStatus describes a peer node and its current state.
 // WARNING: The fields in PeerStatus are merged by the AddPeer method in the StatusBuilder.
 // When adding a new field to PeerStatus, you must update AddPeer to handle merging
@@ -293,6 +306,11 @@ type PeerStatus struct {
 	Online                 bool      // whether node is connected to the control plane
 	ExitNode               bool      // true if this is the currently selected exit node.
 	ExitNodeOption         bool      // true if this node can be an exit node (offered && approved)
+
+	// Protocol is the protocol of the current authenticated session with this peer,
+	// such as [ProtocolWireGuardV1TSPQHybridV1].
+	// It is empty if there is no session.
+	Protocol string `json:",omitzero"`
 
 	// Active is whether the node was recently active. The
 	// definition is somewhat undefined but has historically and
@@ -383,7 +401,7 @@ func (ps *PeerStatus) HasCap(cap nodecap.Cap) bool {
 // Examples: an exit node, a subnet router, an app connector, etc.
 // It is the analogue of [tailcfg.Node.IsRouter].
 func (ps *PeerStatus) IsRouter() bool {
-	// TODO(sfllaw): Keep this aligned with dbx.Node.IsSubnetRouter.
+	// TODO(sfllaw): Keep this aligned with dbx.Node.IsRouter.
 	if ps.AllowedIPs == nil {
 		return false
 	}
@@ -399,6 +417,11 @@ func (ps *PeerStatus) IsRouter() bool {
 // IsTagged reports whether ps is tagged.
 func (ps *PeerStatus) IsTagged() bool {
 	return ps.Tags != nil && ps.Tags.Len() > 0
+}
+
+// IsConn25Connector reports whether ps describes a conn25 connector.
+func (ps *PeerStatus) IsConn25Connector() bool {
+	return ps.HasCap(nodecap.Conn25Connector)
 }
 
 // StatusBuilder is a request to construct a Status. A new StatusBuilder is
@@ -547,9 +570,12 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 		e.SessionProtocol = st.SessionProtocol
 		e.SessionState = st.SessionState
 		e.LastSessionEstablished = st.LastSessionEstablished
-		if st.SessionProtocol == "quic-ip" {
+		if st.SessionProtocol == ProtocolQUICIP || st.SessionProtocol == ProtocolHTTP3IP {
 			e.LastHandshake = time.Time{}
 		}
+	}
+	if v := st.Protocol; v != "" {
+		e.Protocol = v
 	}
 	if v := st.Created; !v.IsZero() {
 		e.Created = v
@@ -704,6 +730,9 @@ table tbody tr:nth-child(even) td { background-color: #f5f5f5; }
 		)
 		f("<td>")
 
+		if ps.Protocol == ProtocolWireGuardV1TSPQHybridV1 {
+			f("hybrid-pq<br>")
+		}
 		if ps.Active {
 			if ps.Relay != "" && ps.CurAddr == "" {
 				f("relay <b>%s</b>", html.EscapeString(ps.Relay))

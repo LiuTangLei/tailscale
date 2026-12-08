@@ -13,6 +13,7 @@ import (
 	"github.com/LiuTangLei/wireguard-go/conn"
 	"github.com/LiuTangLei/wireguard-go/device"
 	"github.com/LiuTangLei/wireguard-go/tun"
+	"tailscale.com/envknob"
 	"tailscale.com/ipn"
 	"tailscale.com/types/key"
 )
@@ -125,7 +126,7 @@ func TestEffectiveAmneziaConfigIncludesEnvironment(t *testing.T) {
 	oldJC, oldI1, oldH1 := amneziaJC, amneziaI1, amneziaH1
 	amneziaJC = func() int { return 7 }
 	amneziaI1 = func() string { return "<b 0xc0><r 32>" }
-	amneziaH1 = func() int { return 100001 }
+	amneziaH1 = func() string { return "100001" }
 	t.Cleanup(func() {
 		amneziaJC, amneziaI1, amneziaH1 = oldJC, oldI1, oldH1
 	})
@@ -161,6 +162,80 @@ func TestEffectiveAmneziaConfigRejectsInvalidEnvironment(t *testing.T) {
 	}
 }
 
+func TestAmneziaHeaderEnvironmentUint32(t *testing.T) {
+	headers := []string{"H1", "H2", "H3", "H4"}
+	for _, header := range headers {
+		envknob.SetenvForTest(t, "TS_AMNEZIA_"+header, "")
+	}
+	for i, header := range headers {
+		for _, tt := range []struct {
+			name, value string
+			want        ipn.MagicHeaderRange
+			wantErr     bool
+		}{
+			{name: "unset"},
+			{name: "zero", value: "0"},
+			{name: "high-bit", value: "2147483648", want: ipn.MagicHeaderRange{Min: 1 << 31, Max: 1 << 31}},
+			{name: "max-uint32", value: "4294967295", want: ipn.MagicHeaderRange{Min: 1<<32 - 1, Max: 1<<32 - 1}},
+			{name: "range", value: "4294967294-4294967295", want: ipn.MagicHeaderRange{Min: 1<<32 - 2, Max: 1<<32 - 1}},
+			{name: "negative", value: "-1", wantErr: true},
+			{name: "overflow", value: "4294967296", wantErr: true},
+			{name: "inverted-range", value: "4294967295-2147483648", wantErr: true},
+			{name: "malformed", value: "not-a-number", wantErr: true},
+		} {
+			t.Run(header+"/"+tt.name, func(t *testing.T) {
+				envName := "TS_AMNEZIA_" + header
+				// Exercise envknob registration too: RegisterInt would terminate
+				// this test process for a valid high-bit value on ARMv7.
+				envknob.SetenvForTest(t, envName, tt.value)
+				got, err := EffectiveAmneziaConfig(ipn.AmneziaWGPrefs{})
+				if tt.wantErr {
+					if err == nil || !strings.Contains(err.Error(), envName) {
+						t.Fatalf("%s=%q error = %v", envName, tt.value, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gotHeader := []ipn.MagicHeaderRange{got.H1, got.H2, got.H3, got.H4}[i]; gotHeader != tt.want {
+					t.Fatalf("%s = %v, want %v", header, gotHeader, tt.want)
+				}
+				uapi, err := amneziaUAPIConfig(ipn.AmneziaWGPrefs{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantValue := tt.want.String()
+				if tt.want.IsZero() {
+					wantValue = strings.TrimPrefix(header, "H")
+				}
+				if want := strings.ToLower(header) + "=" + wantValue + "\n"; !strings.Contains(uapi, want) {
+					t.Fatalf("UAPI missing %q in:\n%s", want, uapi)
+				}
+			})
+		}
+	}
+}
+
+func TestAmneziaHeaderEnvironmentPreferencePrecedence(t *testing.T) {
+	for _, header := range []string{"H1", "H2", "H3", "H4"} {
+		envknob.SetenvForTest(t, "TS_AMNEZIA_"+header, "4294967295")
+	}
+	want := ipn.AmneziaWGPrefs{
+		H1: ipn.MagicHeaderRange{Min: 1001, Max: 1001},
+		H2: ipn.MagicHeaderRange{Min: 1002, Max: 1002},
+		H3: ipn.MagicHeaderRange{Min: 1003, Max: 1003},
+		H4: ipn.MagicHeaderRange{Min: 1004, Max: 1004},
+	}
+	got, err := EffectiveAmneziaConfig(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("explicit preferences replaced by environment: got %#v, want %#v", got, want)
+	}
+}
+
 func TestAmneziaUAPIConfigRejectsLineInjection(t *testing.T) {
 	_, err := amneziaUAPIConfig(ipn.AmneziaWGPrefs{I1: "<b 0xc0>\nprivate_key=00"})
 	if err == nil || !strings.Contains(err.Error(), "control character") {
@@ -183,7 +258,7 @@ func TestNewPeerLookupFunc(t *testing.T) {
 	// LocalBackend provides via wgengine.Engine.SetPeerConfigFunc.
 	psk2 := device.NoisePresharedKey{1, 2, 3}
 	peers := map[device.NoisePublicKey]PeerConfig{
-		k2.Raw32(): {AllowedIPs: []netip.Prefix{ip2}, PresharedKey: psk2},
+		k2.Raw32(): {AllowedIPs: []netip.Prefix{ip2}, PresharedKey: psk2, Hybrid: true},
 	}
 	dev.SetPeerLookupFunc(NewPeerLookupFunc(dev.Bind(), t.Logf, func(pubk device.NoisePublicKey) (PeerConfig, bool) {
 		conf, ok := peers[pubk]
@@ -201,6 +276,9 @@ func TestNewPeerLookupFunc(t *testing.T) {
 			t.Fatal(err)
 		}
 		if want := "preshared_key=0102030000000000000000000000000000000000000000000000000000000000"; !strings.Contains(got, want) {
+			t.Fatalf("device config does not contain %q:\n%s", want, got)
+		}
+		if want := "hybrid=true"; !strings.Contains(got, want) {
 			t.Fatalf("device config does not contain %q:\n%s", want, got)
 		}
 		// An unknown peer should not be found.

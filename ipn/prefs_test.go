@@ -120,6 +120,7 @@ func TestPrefsEqual(t *testing.T) {
 		"AppConnector",
 		"PostureChecking",
 		"NetfilterKind",
+		"Tailnet",
 		"RemoteConfig",
 		"DriveShares",
 		"RelayServerPort",
@@ -415,6 +416,16 @@ func TestPrefsEqual(t *testing.T) {
 			false,
 		},
 		{
+			&Prefs{Tailnet: "required:tn123"},
+			&Prefs{Tailnet: "required:tn123"},
+			true,
+		},
+		{
+			&Prefs{Tailnet: "required:tn123"},
+			&Prefs{Tailnet: "tn123"},
+			false,
+		},
+		{
 			&Prefs{AdvertiseServices: []string{"svc:tux", "svc:xenia"}},
 			&Prefs{AdvertiseServices: []string{"svc:tux", "svc:xenia"}},
 			true,
@@ -694,6 +705,11 @@ func TestPrefsPretty(t *testing.T) {
 			},
 			"linux",
 			`Prefs{ra=false dns=false want=false routes=[] nf=off update=off Persist=nil}`,
+		},
+		{
+			Prefs{PostureChecking: true},
+			"linux",
+			`Prefs{ra=false dns=false want=false routes=[] nf=off update=off posture=true Persist=nil}`,
 		},
 		{
 			Prefs{

@@ -31,6 +31,11 @@ type resumeAnswer struct {
 // handover means a working session is being replaced: packets keep using it
 // until the new one is fully established, which is never slower.
 func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lifecycleStamp, handover bool) (_ *session, early bool, _ error) {
+	cache := p.g.b.clientSessionCache(p.cfg.key)
+	remembered := cache.settings.Load()
+	if remembered == nil || !remembered.EnableExtendedConnect || !remembered.EnableDatagrams {
+		return nil, false, errResumeRejected
+	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	stop := context.AfterFunc(p.ctx, func() { q.CloseWithError(1, "peer actor stopped") })
@@ -41,21 +46,20 @@ func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lif
 		return nil, false, err
 	}
 	stream.SetDeadline(time.Now().Add(10 * time.Second))
-	// The stateful PSK was issued only after a previous authenticated CONNECT.
-	// Its protocol scope fixes H3 DATAGRAM / Extended CONNECT / header limits;
-	// incompatible server configurations invalidate the ticket journal.
+	// Use only SETTINGS remembered from the previous authenticated connection.
+	// The PSK has the same peer scope, but alone does not assert capabilities.
+	// The response path also checks the current connection's actual SETTINGS.
 	u := p.cfg.http3URL
 	req := &http.Request{Method: http.MethodConnect, Proto: "connect-ip", Host: u.Host, URL: u, Header: http.Header{
 		"Authorization": []string{resumeAuthorization}, http3.CapsuleProtocolHeader: []string{"?1"},
 		fragmentHeaderName: []string{fragmentHeaderValue}, serverHintHeader: []string{serverHintValue(p.g.b.factory.cfg.Server)},
 		sessionLifetimeHeader: []string{sessionLifetimeLong},
 	}}
-	cache := p.g.b.clientSessionCache(p.cfg.key)
 	req.Header.Set(packetSizeHeader, packetSizeValue(p.g.b.factory.cfg.MaxPacketSize, uint16(cache.packetSize.Load())))
 	if p.g.b.factory.cfg.TCPRepair && supportsTCPRepair(q) {
 		req.Header.Set(tcpRepairHeader, tcpRepairVersion)
 	}
-	if err := stream.SendRequestHeader(req); err != nil {
+	if err := stream.SendRequestHeader0RTT(req, remembered); err != nil {
 		return nil, false, err
 	}
 	if p.g.b.factory.cfg.earlyData() && !handover && cache.early.Load() {
@@ -94,7 +98,7 @@ func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lif
 	channel.enableTCPRepair(p.g.b.factory.cfg.TCPRepair && answer.repair)
 	channel.client = client
 	channel.tcpStreams = answer.tcpStreams
-	cache.remember(response.Header, answer.fragments)
+	cache.remember(response.Header, answer.fragments, client.Settings())
 	session := p.installBoundChannel(q, true, channel, &attempt, answer.hint)
 	if session == nil {
 		return nil, false, net.ErrClosed
@@ -197,7 +201,7 @@ func (p *peer) confirmEarlyTunnel(q *quic.Conn, client *http3.ClientConn, stream
 		p.g.b.clientSessionCache(p.cfg.key).usePacketSize(s, response.Header)
 		p.rememberServerHint(s, answer.hint)
 	}
-	p.g.b.clientSessionCache(p.cfg.key).remember(response.Header, answer.fragments)
+	p.g.b.clientSessionCache(p.cfg.key).remember(response.Header, answer.fragments, client.Settings())
 	channel.confirm(answer.fragments)
 	p.g.b.counters.ZeroRTTAccepted.Add(1)
 }

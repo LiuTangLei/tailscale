@@ -38,7 +38,7 @@ func (c *Conn) SendWithContext(ctx context.Context, buffs [][]byte, ep conn.Endp
 		metricSendDataNetworkDown.Add(n)
 		return errNetworkDown
 	}
-	return endpoint.sendWithContext(ctx, buffs, offset)
+	return endpoint.sendWithContext(ctx, 0, buffs, offset, false)
 }
 
 func (c *Conn) sendDERPWithContext(ctx context.Context, addr netip.AddrPort, peer key.NodePublic, packet []byte) (bool, error) {

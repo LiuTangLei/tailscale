@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/kube/egressservices"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
@@ -34,10 +35,6 @@ const (
 	// if apiServerProxy.authEnabled is true.
 	authAPIServerProxySAName = "kube-apiserver-auth-proxy"
 )
-
-func pgNodePortServiceName(proxyGroupName string, replica int32) string {
-	return fmt.Sprintf("%s-%d-nodeport", proxyGroupName, replica)
-}
 
 func pgNodePortService(pg *tsapi.ProxyGroup, name string, namespace string) *corev1.Service {
 	return &corev1.Service{
@@ -93,6 +90,9 @@ func pgStatefulSet(pg *tsapi.ProxyGroup, namespace, image, tsFirewallMode string
 		OwnerReferences: pgOwnerReference(pg),
 	}
 	ss.Spec.Replicas = new(pgReplicas(pg))
+	// Start Pods in parallel so one that isn't ready yet, e.g. while its
+	// device awaits approval, doesn't hold back the others.
+	ss.Spec.PodManagementPolicy = appsv1.ParallelPodManagement
 	ss.Spec.Selector = &metav1.LabelSelector{
 		MatchLabels: pgLabels(pg.Name, nil),
 	}
@@ -289,8 +289,9 @@ func pgStatefulSet(pg *tsapi.ProxyGroup, namespace, image, tsFirewallMode string
 	// accessible to the whole cluster network (in the absence of NetworkPolicy
 	// rules).
 	//
-	// TODO(tomhjp): add a readiness probe or gate to Ingress Pods. There is a
-	// small window where the Pod is marked ready but routing can still fail.
+	// TODO(tomhjp): run the readiness probe on Ingress Pods by default. Until a
+	// ProxyClass sets it, there is a small window where the Pod is marked ready
+	// but routing can still fail.
 	if pg.Spec.Type == tsapi.ProxyGroupTypeEgress && !hasLocalAddrPortSet(proxyClass) {
 		c.Lifecycle = &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
@@ -329,7 +330,8 @@ func kubeAPIServerStatefulSet(pg *tsapi.ProxyGroup, namespace, image string, por
 			OwnerReferences: pgOwnerReference(pg),
 		},
 		Spec: appsv1.StatefulSetSpec{
-			Replicas: new(pgReplicas(pg)),
+			Replicas:            new(pgReplicas(pg)),
+			PodManagementPolicy: appsv1.ParallelPodManagement,
 			Selector: &metav1.LabelSelector{
 				MatchLabels: pgLabels(pg.Name, nil),
 			},
@@ -427,7 +429,7 @@ func kubeAPIServerStatefulSet(pg *tsapi.ProxyGroup, namespace, image string, por
 	return sts, nil
 }
 
-func pgServiceAccount(pg *tsapi.ProxyGroup, namespace string) *corev1.ServiceAccount {
+func pgServiceAccount(pg *tsapi.ProxyGroup, namespace string, pullSecrets []corev1.LocalObjectReference) *corev1.ServiceAccount {
 	return &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            pg.Name,
@@ -435,10 +437,41 @@ func pgServiceAccount(pg *tsapi.ProxyGroup, namespace string) *corev1.ServiceAcc
 			Labels:          pgLabels(pg.Name, nil),
 			OwnerReferences: pgOwnerReference(pg),
 		},
+		ImagePullSecrets: pullSecrets,
 	}
 }
 
 func pgRole(pg *tsapi.ProxyGroup, namespace string, shareACMEAccount bool) *rbacv1.Role {
+	var secrets []string
+	for i := range pgReplicas(pg) {
+		secrets = append(secrets,
+			pgConfigSecretName(pg.Name, i), // Config with auth key.
+			pgPodName(pg.Name, i),          // State.
+		)
+	}
+	// Ingress ProxyGroup write replicas need access to the
+	// shared ACME account Secret so they can read the
+	// per-tailnet account key and write it on first use.
+	if pg.Spec.Type == tsapi.ProxyGroupTypeIngress && shareACMEAccount {
+		secrets = append(secrets, kubetypes.ACMEAccountsSecretName)
+	}
+
+	rules := tailscaled.SecretRules(secrets,
+		"get",
+		"patch",
+		"update",
+		"watch", // For k8s-proxy, which watches its config Secret by name.
+	)
+	rules = append(rules, rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs: []string{
+			"create",
+			"patch",
+			"get",
+		},
+	})
+
 	return &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            pg.Name,
@@ -446,49 +479,7 @@ func pgRole(pg *tsapi.ProxyGroup, namespace string, shareACMEAccount bool) *rbac
 			Labels:          pgLabels(pg.Name, nil),
 			OwnerReferences: pgOwnerReference(pg),
 		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets"},
-				Verbs: []string{
-					"list",
-					"watch", // For k8s-proxy.
-				},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets"},
-				Verbs: []string{
-					"get",
-					"patch",
-					"update",
-				},
-				ResourceNames: func() (secrets []string) {
-					for i := range pgReplicas(pg) {
-						secrets = append(secrets,
-							pgConfigSecretName(pg.Name, i), // Config with auth key.
-							pgPodName(pg.Name, i),          // State.
-						)
-					}
-					// Ingress ProxyGroup write replicas need access to the
-					// shared ACME account Secret so they can read the
-					// per-tailnet account key and write it on first use.
-					if pg.Spec.Type == tsapi.ProxyGroupTypeIngress && shareACMEAccount {
-						secrets = append(secrets, kubetypes.ACMEAccountsSecretName)
-					}
-					return secrets
-				}(),
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"events"},
-				Verbs: []string{
-					"create",
-					"patch",
-					"get",
-				},
-			},
-		},
+		Rules: rules,
 	}
 }
 
@@ -564,14 +555,17 @@ func isAuthAPIServerProxy(pg *tsapi.ProxyGroup) bool {
 		*pg.Spec.KubeAPIServer.Mode == tsapi.APIServerProxyModeAuth
 }
 
+// pgStateSecrets returns the state Secrets for each replica of the ProxyGroup.
+// The state Secrets have no owner reference. The ProxyGroup finalizer reads
+// them to find the tailnet devices, so a foreground delete must not remove
+// them first. ProxyGroupReconciler.maybeCleanup deletes them.
 func pgStateSecrets(pg *tsapi.ProxyGroup, namespace string) (secrets []*corev1.Secret) {
 	for i := range pgReplicas(pg) {
 		secrets = append(secrets, &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:            pgStateSecretName(pg.Name, i),
-				Namespace:       namespace,
-				Labels:          pgSecretLabels(pg.Name, kubetypes.LabelSecretTypeState),
-				OwnerReferences: pgOwnerReference(pg),
+				Name:      pgStateSecretName(pg.Name, i),
+				Namespace: namespace,
+				Labels:    pgSecretLabels(pg.Name, kubetypes.LabelSecretTypeState),
 			},
 		})
 	}

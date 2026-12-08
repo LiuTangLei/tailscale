@@ -17,14 +17,14 @@ import subprocess
 import time
 
 WG = 'github.com/LiuTangLei/wireguard-go'
-WG_VERSION = 'v0.0.35'
+WG_VERSION = 'v0.0.36'
 QUIC = 'github.com/quic-go/quic-go'
 QUIC_FORK = 'github.com/LiuTangLei/quic-go'
-QUIC_VERSION = 'v0.65.0-quic.4'
+QUIC_VERSION = 'v0.66.0-quic.1'
 UTLS = 'github.com/refraction-networking/utls'
 UTLS_FORK = 'github.com/LiuTangLei/utls'
-UTLS_VERSION = 'v1.8.3-0.20261021023852-7effde6a93dc'
-PLATFORMS = ('linux/amd64', 'linux/arm64', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64')
+UTLS_VERSION = 'v1.8.3-quic.1'
+PLATFORMS = ('linux/amd64', 'linux/arm64', 'linux/arm', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64')
 
 
 def command(argv: list[str], env: dict[str, str], timeout: int = 240) -> str:
@@ -54,7 +54,7 @@ def digest(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--tag', default='v1.104.6-r1')
+    p.add_argument('--tag', default='v1.106.4')
     p.add_argument('--source-ref', help='local ref when the upstream version tag is already present')
     p.add_argument('--jobs', type=int, default=2)
     a = p.parse_args()
@@ -65,7 +65,7 @@ def main() -> None:
     if out == root or root in out.parents:
         p.error('output must be outside the checkout')
     env = os.environ.copy()
-    env.update(GOWORK='off', GOFLAGS='', GOPROXY='https://proxy.golang.org', GOSUMDB='sum.golang.org', GONOSUMDB='', GOPRIVATE='', CGO_ENABLED='0', GOMAXPROCS='3')
+    env.update(GOWORK='off', GOFLAGS='', GOPROXY='https://proxy.golang.org', GOSUMDB='sum.golang.org', GONOPROXY='', GONOSUMDB='', GOPRIVATE='', CGO_ENABLED='0', GOMAXPROCS='3')
     for k in ('GOOS', 'GOARCH', 'GOARM', 'GO386', 'GOAMD64', 'GOMIPS', 'GOMIPS64', 'TAGS', 'TS_USE_TOOLCHAIN'):
         env.pop(k, None)
     if command(['git', 'status', '--porcelain'], env).strip():
@@ -99,9 +99,9 @@ def main() -> None:
         'go_version': command(['go', 'version'], env).strip(),
         'dependency_mode': 'published Go modules; no local paths or overlays',
         'dependencies': {
-            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': '144040cc00e7c1e631f9d4bad53ef5a348a071e6'},
-            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '490032da4e7405d552492221052d7f37e5cd5515'},
-            UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': '7effde6a93dc68c3535eaa590b6d28c503e18ff6'},
+            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': '22c33f8f67e2ce740321f85230ab0a208368d34c'},
+            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '57e26b5ee2b007a8ce6373173db08f676458c435'},
+            UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': 'dcdd517fed827c06b310216bd1219b3e08a35741'},
         },
         'assets': [],
         'runtime_scope': 'standalone CLI/daemon binaries; not signed application installers, APKs or IPAs',
@@ -109,12 +109,15 @@ def main() -> None:
 
     def build(platform: str, name: str) -> dict:
         goos, arch = platform.split('/')
-        filename = f'{name}-{goos}-{arch}' + ('.exe' if goos == 'windows' else '')
+        artifact_arch = 'armv7' if arch == 'arm' else arch
+        filename = f'{name}-{goos}-{artifact_arch}' + ('.exe' if goos == 'windows' else '')
         path = out / filename
         started = time.monotonic()
         build_env = {**env, 'GOOS': goos, 'GOARCH': arch,
                      'CGO_ENABLED': '1' if goos == 'darwin' else '0',
                      'TAGS': 'ts_apple_no_network_extension' if goos == 'darwin' else ''}
+        if arch == 'arm':
+            build_env['GOARM'] = '7'
         command(['sh', './build_dist.sh', '-o', str(path), './cmd/' + name], build_env, timeout=900)
         info = '\n'.join(command(['go', 'version', '-m', str(path)], env).splitlines()[1:])
         # The CLI is an API client and need not link either crypto engine.
@@ -138,7 +141,7 @@ def main() -> None:
             # get an automatic linker signature, so sign both architectures.
             command(['/usr/bin/codesign', '--force', '--sign', '-', str(path)], env)
             command(['/usr/bin/codesign', '--verify', '--strict', str(path)], env)
-        result = {'name': filename, 'bytes': path.stat().st_size, 'sha256': digest(path), 'platform': platform, 'links_packet_engines': name == 'tailscaled', 'linked_long_version': long_version, 'seconds': round(time.monotonic() - started, 2)}
+        result = {'name': filename, 'bytes': path.stat().st_size, 'sha256': digest(path), 'platform': platform + ('/v7' if arch == 'arm' else ''), 'links_packet_engines': name == 'tailscaled', 'linked_long_version': long_version, 'seconds': round(time.monotonic() - started, 2)}
         print('BUILT', filename, result['sha256'], flush=True)
         return result
 
@@ -158,7 +161,7 @@ def main() -> None:
     checksums = [f"{x['sha256']}  {x['name']}" for x in manifest['assets']]
     checksums.append(f"{digest(out / 'BUILD-MANIFEST.json')}  BUILD-MANIFEST.json")
     (out / 'SHA256SUMS').write_text('\n'.join(checksums) + '\n')
-    print('ALL 12 RELEASE BINARIES VERIFIED', commit, flush=True)
+    print(f'ALL {len(manifest["assets"])} RELEASE BINARIES VERIFIED', commit, flush=True)
 
 
 if __name__ == '__main__':

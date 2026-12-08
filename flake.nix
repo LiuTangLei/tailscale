@@ -121,7 +121,7 @@
         # things, but for now, we hardcode the default of port 41641 (taken from
         # ./cmd/tailscaled/tailscaled.defaults).
         postInstall =
-          pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             wrapProgram $out/bin/tailscaled --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.iproute2 pkgs.iptables pkgs.getent pkgs.shadow]}
             wrapProgram $out/bin/tailscale --suffix PATH : ${pkgs.lib.makeBinPath [pkgs.procps]}
 
@@ -154,7 +154,6 @@
           graphviz
           perl
           go_1_27
-          yarn
 
           # qemu and e2fsprogs are needed for natlab
           qemu
@@ -173,4 +172,4 @@
     });
   };
 }
-# nix-direnv cache busting line: sha256-IJ0m56UP0RyMBE5eQeQ082EMJZfvrgE37lfPHE2ujCA=
+# nix-direnv cache busting line: sha256-NCb6McDN52eo4QAeLyMTg7U7pNPeX91yy85LGv9sNJA=

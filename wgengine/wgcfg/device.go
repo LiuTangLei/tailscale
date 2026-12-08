@@ -31,10 +31,12 @@ var (
 	amneziaI3   = envknob.RegisterString("TS_AMNEZIA_I3")
 	amneziaI4   = envknob.RegisterString("TS_AMNEZIA_I4")
 	amneziaI5   = envknob.RegisterString("TS_AMNEZIA_I5")
-	amneziaH1   = envknob.RegisterInt("TS_AMNEZIA_H1")
-	amneziaH2   = envknob.RegisterInt("TS_AMNEZIA_H2")
-	amneziaH3   = envknob.RegisterInt("TS_AMNEZIA_H3")
-	amneziaH4   = envknob.RegisterInt("TS_AMNEZIA_H4")
+	// Header values span uint32 even on 32-bit platforms. Parse their text
+	// with the other AWG ranges instead of going through a platform-sized int.
+	amneziaH1 = envknob.RegisterString("TS_AMNEZIA_H1")
+	amneziaH2 = envknob.RegisterString("TS_AMNEZIA_H2")
+	amneziaH3 = envknob.RegisterString("TS_AMNEZIA_H3")
+	amneziaH4 = envknob.RegisterString("TS_AMNEZIA_H4")
 
 	amneziaHeaderProtectionKey    = envknob.RegisterString("TS_AMNEZIA_HEADER_PROTECTION_KEY")
 	amneziaContentPaddingAddition = envknob.RegisterString("TS_AMNEZIA_CONTENT_PADDING_ADDITION")
@@ -52,24 +54,34 @@ func NewDevice(tunDev tun.Device, bind conn.Bind, logger *device.Logger) *device
 
 func getDeviceMetrics() device.Option {
 	return device.WithMetrics(device.Metrics{
-		MessageInitiationTXAttemptInitial: metricMessageInitiationTXAttemptInitial,
-		MessageInitiationTXAttemptRetry:   metricMessageInitiationTXAttemptRetry,
-		MessageResponseTXAttempt:          metricMessageResponseTXAttempt,
-		MessageCookieReplyTXAttempt:       metricMessageCookieReplyTXAttempt,
-		HandshakeInitiatorCompleted:       metricHandshakeInitiatorCompleted,
-		HandshakeResponderCompleted:       metricHandshakeResponderCompleted,
-		MessageTransportRXDroppedReplay:   metricMessageTransportRXDroppedReplay,
+		MessageInitiationTXAttemptInitial:       metricMessageInitiationTXAttemptInitial,
+		MessageHybridInitiationTXAttemptInitial: metricMessageHybridInitiationTXAttemptInitial,
+		MessageInitiationTXAttemptRetry:         metricMessageInitiationTXAttemptRetry,
+		MessageHybridInitiationTXAttemptRetry:   metricMessageHybridInitiationTXAttemptRetry,
+		MessageResponseTXAttempt:                metricMessageResponseTXAttempt,
+		MessageHybridResponseTXAttempt:          metricMessageHybridResponseTXAttempt,
+		MessageCookieReplyTXAttempt:             metricMessageCookieReplyTXAttempt,
+		HandshakeInitiatorCompleted:             metricHandshakeInitiatorCompleted,
+		HandshakeHybridInitiatorCompleted:       metricHandshakeHybridInitiatorCompleted,
+		HandshakeResponderCompleted:             metricHandshakeResponderCompleted,
+		HandshakeHybridResponderCompleted:       metricHandshakeHybridResponderCompleted,
+		MessageTransportRXDroppedReplay:         metricMessageTransportRXDroppedReplay,
 	})
 }
 
 var (
-	metricMessageInitiationTXAttemptInitial = clientmetric.NewCounter("wireguard_message_initiation_tx_attempt_initial")
-	metricMessageInitiationTXAttemptRetry   = clientmetric.NewCounter("wireguard_message_initiation_tx_attempt_retry")
-	metricMessageResponseTXAttempt          = clientmetric.NewCounter("wireguard_message_response_tx_attempt")
-	metricMessageCookieReplyTXAttempt       = clientmetric.NewCounter("wireguard_message_cookie_reply_tx_attempt")
-	metricHandshakeInitiatorCompleted       = clientmetric.NewCounter("wireguard_handshake_initiator_completed")
-	metricHandshakeResponderCompleted       = clientmetric.NewCounter("wireguard_handshake_responder_completed")
-	metricMessageTransportRXDroppedReplay   = clientmetric.NewCounter("wireguard_message_transport_rx_dropped_replay")
+	metricMessageInitiationTXAttemptInitial       = clientmetric.NewCounter("wireguard_message_initiation_tx_attempt_initial")
+	metricMessageHybridInitiationTXAttemptInitial = clientmetric.NewCounter("wireguard_message_hybrid_initiation_tx_attempt_initial")
+	metricMessageInitiationTXAttemptRetry         = clientmetric.NewCounter("wireguard_message_initiation_tx_attempt_retry")
+	metricMessageHybridInitiationTXAttemptRetry   = clientmetric.NewCounter("wireguard_message_hybrid_initiation_tx_attempt_retry")
+	metricMessageResponseTXAttempt                = clientmetric.NewCounter("wireguard_message_response_tx_attempt")
+	metricMessageHybridResponseTXAttempt          = clientmetric.NewCounter("wireguard_message_hybrid_response_tx_attempt")
+	metricMessageCookieReplyTXAttempt             = clientmetric.NewCounter("wireguard_message_cookie_reply_tx_attempt")
+	metricHandshakeInitiatorCompleted             = clientmetric.NewCounter("wireguard_handshake_initiator_completed")
+	metricHandshakeHybridInitiatorCompleted       = clientmetric.NewCounter("wireguard_handshake_hybrid_initiator_completed")
+	metricHandshakeResponderCompleted             = clientmetric.NewCounter("wireguard_handshake_responder_completed")
+	metricHandshakeHybridResponderCompleted       = clientmetric.NewCounter("wireguard_handshake_hybrid_responder_completed")
+	metricMessageTransportRXDroppedReplay         = clientmetric.NewCounter("wireguard_message_transport_rx_dropped_replay")
 )
 
 // NewPeerLookupFunc returns a [device.PeerLookupFunc] that lazily
@@ -90,6 +102,7 @@ func NewPeerLookupFunc(bind conn.Bind, logf logger.Logf, peerConfig func(device.
 		return &device.NewPeerConfig{
 			AllowedIPs:   conf.AllowedIPs,
 			PresharedKey: conf.PresharedKey,
+			Hybrid:       conf.Hybrid,
 			Endpoint:     ep,
 		}, true
 	}
@@ -124,19 +137,6 @@ func EffectiveAmneziaConfig(prefs ipn.AmneziaWGPrefs) (ipn.AmneziaWGPrefs, error
 			return 0, fmt.Errorf("%s must be between 0 and %d, got %d", name, 1<<16-1, configured)
 		}
 		return uint16(configured), nil
-	}
-	resolveHeader := func(name string, value ipn.MagicHeaderRange, envValue func() int) (ipn.MagicHeaderRange, error) {
-		if !value.IsZero() {
-			return value, nil
-		}
-		configured := envValue()
-		if configured < 0 || uint64(configured) > 1<<32-1 {
-			return ipn.MagicHeaderRange{}, fmt.Errorf("%s must be between 0 and %d, got %d", name, uint64(1<<32-1), configured)
-		}
-		if configured == 0 {
-			return value, nil
-		}
-		return ipn.MagicHeaderRange{Min: uint32(configured), Max: uint32(configured)}, nil
 	}
 	resolveRange := func(name string, value ipn.MagicHeaderRange, envValue func() string) (ipn.MagicHeaderRange, error) {
 		if !value.IsZero() {
@@ -191,23 +191,12 @@ func EffectiveAmneziaConfig(prefs ipn.AmneziaWGPrefs) (ipn.AmneziaWGPrefs, error
 	for _, field := range []struct {
 		name     string
 		value    *ipn.MagicHeaderRange
-		envValue func() int
+		envValue func() string
 	}{
 		{"TS_AMNEZIA_H1", &prefs.H1, amneziaH1},
 		{"TS_AMNEZIA_H2", &prefs.H2, amneziaH2},
 		{"TS_AMNEZIA_H3", &prefs.H3, amneziaH3},
 		{"TS_AMNEZIA_H4", &prefs.H4, amneziaH4},
-	} {
-		*field.value, err = resolveHeader(field.name, *field.value, field.envValue)
-		if err != nil {
-			return ipn.AmneziaWGPrefs{}, err
-		}
-	}
-	for _, field := range []struct {
-		name     string
-		value    *ipn.MagicHeaderRange
-		envValue func() string
-	}{
 		{"TS_AMNEZIA_CONTENT_PADDING_ADDITION", &prefs.ContentPaddingAddition, amneziaContentPaddingAddition},
 		{"TS_AMNEZIA_REKEY_AFTER_TIME", &prefs.RekeyAfterTime, amneziaRekeyAfterTime},
 		{"TS_AMNEZIA_REKEY_TIMEOUT", &prefs.RekeyTimeout, amneziaRekeyTimeout},

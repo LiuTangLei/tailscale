@@ -22,10 +22,29 @@ var (
 	remove = flag.String("remove", "", "a comma-separated list of features to remove from the build. (without the 'ts_omit_' prefix)")
 	add    = flag.String("add", "", "a comma-separated list of features or tags to add, if --min is used.")
 	list   = flag.Bool("list", false, "if true, list all known features and what they do")
+
+	extraSmall = flag.Bool("extra-small", false, "shorthand for build_dist.sh --extra-small's tags: --min --add="+joinFeatures(featuretags.ExtraSmall))
+	tsnet      = flag.Bool("tsnet", false, "keep the features tsnet requires ("+joinFeatures(featuretags.TSNetMin)+"): with --min, add them; with --remove, refuse to remove them")
 )
+
+func joinFeatures(fts []featuretags.FeatureTag) string {
+	var ss []string
+	for _, ft := range fts {
+		ss = append(ss, string(ft))
+	}
+	return strings.Join(ss, ",")
+}
 
 func main() {
 	flag.Parse()
+
+	if *extraSmall {
+		if *min || *add != "" {
+			log.Fatalf("--extra-small can't be combined with --min or --add")
+		}
+		*min = true
+		*add = joinFeatures(featuretags.ExtraSmall)
+	}
 
 	features := featuretags.Features
 
@@ -37,6 +56,9 @@ func main() {
 	}
 
 	var keep []featuretags.FeatureTag
+	if *tsnet {
+		keep = append(keep, featuretags.TSNetMin...)
+	}
 	for t := range strings.SplitSeq(*add, ",") {
 		if t != "" {
 			keep = append(keep, featuretags.FeatureTag(t))
@@ -62,6 +84,11 @@ func main() {
 		removeSet.Add(f)
 	}
 	for ft := range removeSet {
+		if *tsnet && slices.ContainsFunc(featuretags.TSNetMin, func(need featuretags.FeatureTag) bool {
+			return featuretags.Requires(need).Contains(ft)
+		}) {
+			log.Fatalf("cannot remove %q with --tsnet; tsnet requires it", ft)
+		}
 		set := featuretags.RequiredBy(ft)
 		for dependent := range set {
 			if !removeSet.Contains(dependent) {

@@ -151,6 +151,7 @@ type userspaceEngine struct {
 	closing        bool             // Close was called (even if we're still closing)
 	statusCallback StatusCallback
 	endpoints      []tailcfg.Endpoint
+	lastStatusAsOf time.Time                           // AsOf of the last status from getStatus
 	pendOpen       map[flowtrackTuple]*pendingOpenFlow // see pendopen.go
 
 	// pongCallback is the map of response handlers waiting for disco or TSMP
@@ -499,6 +500,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		EventBus:       e.eventBus,
 		Logf:           logf,
 		Port:           conf.ListenPort,
+		UDPSockets:     envknob.MaxQueues(), // in sync with tun queues
 		EndpointsFunc:  endpointsFn,
 		DERPActiveFunc: e.RequestStatus,
 		IdleFunc:       e.tundev.IdleDuration,
@@ -615,7 +617,9 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		}
 	} else {
 		e.logf("Creating WireGuard/AWG device...")
-		e.packet = &wgPacketEngine{dev: wgcfg.NewDevice(e.tundev, e.transport.Bind(), e.wgLogger.DeviceLogger), logf: e.logf}
+		wg := wgcfg.NewDevice(e.tundev, e.transport.Bind(), e.wgLogger.DeviceLogger)
+		e.magicConn.SetPacketIsRetry(wg.PacketIsRetry)
+		e.packet = &wgPacketEngine{dev: wg, logf: e.logf}
 	}
 	closePool.addFunc(e.packet.Close)
 	closePool.addFunc(func() {
@@ -706,7 +710,6 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 	}
 
 	eventbus.SubscribeFunc(ec, func(update events.DiscoKeyAdvertisement) {
-		e.logf("[v1] wgengine: got TSMP disco key advertisement from %v via eventbus", update.Src)
 		if e.magicConn == nil {
 			e.logf("wgengine: no magicConn")
 			return
@@ -734,7 +737,7 @@ func echoRespondToAll(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) (filter.
 		header := p.ICMP4Header()
 		header.ToResponse()
 		outp := packet.Generate(&header, p.Payload())
-		t.InjectOutbound(outp)
+		t.TryInjectOutbound(outp)
 		// We already responded to it, but it's not an error.
 		// Proceed with regular delivery. (Since this code is only
 		// used in fake mode, regular delivery just means throwing
@@ -838,7 +841,7 @@ func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(netip.Addr) (_ key.NodeP
 	e.packet.SetRouteFunc(fn)
 }
 
-func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, PeerWireGuardState)) {
+func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, device.PeerSessionInfo)) {
 	e.packet.SetSessionCallback(fn)
 }
 
@@ -872,21 +875,6 @@ func (e *userspaceEngine) SetNetLogSource(src NetLogSource) {
 // wireguard-go log wrapper to rewrite peer references in log lines.
 func (e *userspaceEngine) SetWGPeerLookup(fn func(wgString string) (tsString string, ok bool)) {
 	e.wgPeerLookup.Store(fn)
-}
-
-func peerWireGuardStateFromDevice(state device.PeerSessionState) PeerWireGuardState {
-	switch state {
-	case device.PeerSessionNone:
-		return PeerWireGuardStateNone
-	case device.PeerSessionHandshake:
-		return PeerWireGuardStateHandshake
-	case device.PeerSessionEstablished:
-		return PeerWireGuardStateEstablished
-	case device.PeerSessionExpired:
-		return PeerWireGuardStateExpired
-	default:
-		panic(fmt.Sprintf("unexpected wireguard-go PeerSessionState %d", state))
-	}
 }
 
 // ResetAndStop resets the engine to a clean state (like calling Reconfig
@@ -1148,9 +1136,17 @@ func (e *userspaceEngine) getStatus() (*Status, error) {
 	// (See comment in userspaceEngine's declaration.)
 	derpConns := e.magicConn.DERPs()
 
+	// Stamp AsOf when endpoints are read, strictly increasing, so the
+	// status consumer's AsOf ordering check discards any status carrying
+	// stale endpoints, even with coarse clocks.
 	e.mu.Lock()
 	closing := e.closing
 	localAddrs := slices.Clone(e.endpoints)
+	asOf := time.Now()
+	if !asOf.After(e.lastStatusAsOf) {
+		asOf = e.lastStatusAsOf.Add(1)
+	}
+	e.lastStatusAsOf = asOf
 	e.mu.Unlock()
 
 	if closing {
@@ -1168,7 +1164,7 @@ func (e *userspaceEngine) getStatus() (*Status, error) {
 	}
 
 	return &Status{
-		AsOf:       time.Now(),
+		AsOf:       asOf,
 		LocalAddrs: localAddrs,
 		Peers:      peers,
 		DERPs:      derpConns,

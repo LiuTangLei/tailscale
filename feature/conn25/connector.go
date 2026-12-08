@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tailscale.com/net/packet"
+	"tailscale.com/net/routelimits"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
@@ -27,6 +28,10 @@ func (c *connector) handleTransitIPRequest(n tailcfg.NodeView, peerV4 netip.Addr
 		c.logf("[Unexpected] peer attempt to map a transit IP to dest IP did not have matching families: node: %s, tIPv4: %v dIPv4: %v",
 			n.StableID(), tipr.TransitIP.Is4(), tipr.DestinationIP.Is4())
 		return TransitIPResponse{Code: AddrFamilyMismatch, Message: addrFamilyMismatchMessage}
+	}
+
+	if c.destIsDisallowed(tipr.DestinationIP) {
+		return TransitIPResponse{Code: DisallowedDestination, Message: disallowedDestinationMessage}
 	}
 
 	// The transit address has to come from a transit IP pool we're configured with.
@@ -89,6 +94,9 @@ type connector struct {
 
 	// Remember to add new fields to [connector.reset] if needed.
 	mu sync.Mutex // protects the fields below
+	// tokenSecret is the random secret used to mint and verify tokens in TransitIPRequests.
+	// It is generated in memory at creation, rotated on [connector.reset] (ie on profile change), and not persisted.
+	tokenSecret [tokenSecretLen]byte
 	// transitIPs is a map of connector client peer IP -> client transitIPs that we update as connector client peers instruct us to, and then use to route traffic to its destination on behalf of connector clients.
 	// Note that each peer could potentially have two maps: one for its IPv4 address, and one for its IPv6 address. The transit IPs map for a given peer IP will contain transit IPs of the same family as the peer's IP.
 	transitIPs map[netip.Addr]map[netip.Addr]appAddr
@@ -108,7 +116,7 @@ type transitIPExpiryEntry struct {
 func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lookupAddrBySrcIPAndTransitIP(srcIP, transitIP)
+	return c.lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
 }
 
 // transitIPInPool reports whether tip is within the transit IP pool of its
@@ -121,11 +129,29 @@ func (c *connector) transitIPInPool(tip netip.Addr) bool {
 	return ipSets.v6Transit != nil && ipSets.v6Transit.Contains(tip)
 }
 
+func (c *connector) destIsDisallowed(dst netip.Addr) bool {
+	if routelimits.IsDisallowed(dst) || c.destinationInPools(dst) {
+		return true
+	}
+	// TODO(tailscale/corp#50542): remove this condition when we have a configurable check
+	return dst.IsPrivate()
+}
+
+// destinationInPool reports whether dst is within one of the magic or transit IP pools,
+// of its address family, that this connector is configured with. Forwarding to such
+// an address would route back into conn25's own mapping layer rather than out to an app.
+func (c *connector) destinationInPools(dst netip.Addr) bool {
+	ipSets := c.getIPSets()
+	magic, transit := ipSets.v6Magic, ipSets.v6Transit
+	if dst.Unmap().Is4() {
+		magic, transit = ipSets.v4Magic, ipSets.v4Transit
+	}
+	return (magic != nil && magic.Contains(dst)) || (transit != nil && transit.Contains(dst))
+}
+
 // packetFilterAllow returns true if the provided packet has a Src that is in
 // the configured transit IP range for this connector, false otherwise.
 func (c *connector) packetFilterAllow(p packet.Parsed) (bool, string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	ipSets := c.getIPSets()
 	if ipSets.v4Transit != nil && ipSets.v4Transit.Contains(p.Dst.Addr()) {
 		return true, packetFilterAllowReason
@@ -136,7 +162,10 @@ func (c *connector) packetFilterAllow(p packet.Parsed) (bool, string) {
 	return false, ""
 }
 
-func (c *connector) lookupAddrBySrcIPAndTransitIP(srcIP, transitIP netip.Addr) (netip.Addr, bool) {
+// lookupAddrBySrcIPAndTransitIPLocked returns the real destination IP that the
+// peer at srcIP registered for transitIP, or (zero, false) if it registered
+// none. c.mu must be held.
+func (c *connector) lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP netip.Addr) (netip.Addr, bool) {
 	m, ok := c.transitIPs[srcIP]
 	if !ok || m == nil {
 		return netip.Addr{}, false
@@ -224,4 +253,6 @@ func (c *connector) reset() {
 
 	c.transitIPs = make(map[netip.Addr]map[netip.Addr]appAddr)
 	c.expiryQueue = list.New()
+	// old tokens should no longer verify
+	c.tokenSecret = newTokenSecret()
 }

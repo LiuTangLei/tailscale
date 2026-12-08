@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/quic-go/quic-go/http3"
 	"tailscale.com/atomicfile"
 )
 
@@ -337,6 +339,11 @@ func (s *serverTicketStore) snapshot() map[string]any {
 type peerSessionCache struct {
 	mu     sync.Mutex
 	ticket *tls.ClientSessionState
+	// settings is an immutable snapshot received on the last authenticated
+	// HTTP/3 connection. Like the client ticket, it stays in memory within this
+	// exact local-backend / peer scope; ticket possession does not manufacture
+	// support for Extended CONNECT or HTTP Datagrams.
+	settings atomic.Pointer[http3.Settings]
 	// fragments is what the peer answered about the fragmentation extension
 	// the last time it was asked. An early tunnel starts from it.
 	fragments atomic.Bool
@@ -352,7 +359,14 @@ type peerSessionCache struct {
 }
 
 // remember records the capabilities stated in an authenticated answer.
-func (c *peerSessionCache) remember(h http.Header, fragments bool) {
+func (c *peerSessionCache) remember(h http.Header, fragments bool, settings *http3.Settings) {
+	if settings == nil {
+		c.settings.Store(nil)
+	} else {
+		remembered := *settings
+		remembered.Other = maps.Clone(settings.Other)
+		c.settings.Store(&remembered)
+	}
 	c.fragments.Store(fragments)
 	c.early.Store(h.Get(earlyDataHeader) == "1" && len(h.Values(earlyDataHeader)) == 1)
 }
@@ -369,7 +383,12 @@ func (c *peerSessionCache) Put(_ string, ticket *tls.ClientSessionState) {
 	defer c.mu.Unlock()
 	c.ticket = ticket
 }
-func (c *peerSessionCache) clear() { c.mu.Lock(); defer c.mu.Unlock(); c.ticket = nil }
+func (c *peerSessionCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ticket = nil
+	c.settings.Store(nil)
+}
 
 // Keep journal errors useful without ever including ticket contents.
 func ticketStoreError(err error) error {

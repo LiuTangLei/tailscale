@@ -4,13 +4,13 @@
 package ipnlocal
 
 import (
-	"net/netip"
 	"testing"
 
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/wgengine/transportprofile"
+	"tailscale.com/wgengine/wgcfg"
 )
 
 func TestTransportPeerCoverageUsesLiveRoutablePeers(t *testing.T) {
@@ -22,7 +22,7 @@ func TestTransportPeerCoverageUsesLiveRoutablePeers(t *testing.T) {
 		(&tailcfg.Node{Key: unroutable}).View(),
 	}
 	profile := transportprofile.Profile{Peers: []ipn.TransportPeer{{PublicKey: pinned.String()}}}
-	allowed := func(k key.NodePublic) ([]netip.Prefix, bool) { return nil, k != unroutable }
+	allowed := func(k key.NodePublic) (wgcfg.PeerConfig, bool) { return wgcfg.PeerConfig{}, k != unroutable }
 	missing := unconfiguredTransportPeers(profile, peers, allowed)
 	if len(missing) != 1 || missing[0].PublicKey != legacy.String() {
 		t.Fatalf("missing=%+v", missing)

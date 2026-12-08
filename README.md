@@ -1,14 +1,14 @@
 # Tailscale with AmneziaWG and QUIC
 
-**Current release: [v1.104.4](https://github.com/LiuTangLei/tailscale/releases/tag/v1.104.4).**
+**Current desktop/server release: [v1.106.4](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4).**
 
 | Platform | Download |
 | --- | --- |
-| Linux, macOS, Windows | [CLI and daemon](https://github.com/LiuTangLei/tailscale/releases/tag/v1.104.4) |
-| Android | [Signed APK](https://github.com/LiuTangLei/tailscale-android/releases/tag/v1.104.4) |
-| iOS | [AwgScale IPA](https://github.com/LiuTangLei/AwgScale/releases/tag/v1.104.4) |
-| OpenWrt | [IPK / APK packages](https://github.com/LiuTangLei/openwrt-tailscale-awg/releases/tag/v1.104.4) |
-| Docker | `ltlei/tailscale-awg:v1.104.4` |
+| Linux (amd64, arm64, ARMv7), macOS, Windows | [CLI and daemon](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4) |
+| Android | [Signed APK](https://github.com/LiuTangLei/tailscale-android/releases/latest) |
+| iOS | [AwgScale IPA](https://github.com/LiuTangLei/AwgScale/releases/latest) |
+| OpenWrt | [IPK / APK packages](https://github.com/LiuTangLei/openwrt-tailscale-awg/releases/latest) |
+| Docker | `ltlei/tailscale-awg:v1.106.4` |
 
 [Install and upgrade](https://github.com/LiuTangLei/tailscale-awg-installer#install).
 The release includes native WireGuard, AWG v2/v3 and QUIC over HTTP/3.
@@ -36,7 +36,7 @@ see [https://tailscale.com/opensource/](https://tailscale.com/opensource/).
 
 ## Using
 
-Use the [1.104.4 release](https://github.com/LiuTangLei/tailscale/releases/tag/v1.104.4)
+Use the [1.106.4 release](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4)
 and the [platform installers](https://github.com/LiuTangLei/tailscale-awg-installer#install).
 Mobile and OpenWrt downloads are listed above.
 
@@ -47,7 +47,7 @@ releases with our [Go fork](https://github.com/tailscale/go/), its use is not
 required.)
 
 ```
-git clone --branch v1.104.4 https://github.com/LiuTangLei/tailscale.git
+git clone --branch v1.106.4 https://github.com/LiuTangLei/tailscale.git
 cd tailscale
 ./build_dist.sh -o tailscale ./cmd/tailscale
 ./build_dist.sh -o tailscaled ./cmd/tailscaled

@@ -348,16 +348,18 @@ type Network struct {
 
 	wanIP6 netip.Prefix // global unicast router in host bits; CIDR is /64 delegated to LAN
 
-	wanIP4                      netip.Addr // IPv4 WAN IP, if any
-	lanIP4                      netip.Prefix
-	nodes                       []*Node
-	breakWAN4                   bool // whether to break WAN IPv4 connectivity
-	network                     *network
+	wanIP4    netip.Addr // IPv4 WAN IP, if any
+	lanIP4    netip.Prefix
+	nodes     []*Node
+	breakWAN4 bool // whether to break WAN IPv4 connectivity
+	network   *network
 
 	svcs set.Set[NetworkService]
 
 	latency  time.Duration // latency applied to interface writes
 	lossRate float64       // chance of packet loss (0.0 to 1.0)
+
+	portMapLifetime time.Duration // max NAT-PMP/PCP mapping lifetime, if non-zero
 
 	// ...
 	err error // carried error
@@ -376,6 +378,12 @@ func (n *Network) SetPacketLoss(rate float64) {
 		rate = 1
 	}
 	n.lossRate = rate
+}
+
+// SetPortMapLifetime caps the lifetime of NAT-PMP and PCP mappings granted by
+// this network's router to d. UPnP mappings are unaffected.
+func (n *Network) SetPortMapLifetime(d time.Duration) {
+	n.portMapLifetime = d
 }
 
 // SetBlackholedIPv4 sets whether the network should blackhole all IPv4 traffic
@@ -403,6 +411,12 @@ func (n *Network) CanTakeMoreNodes() bool {
 // traffic for the specified addr starting immediately.
 func (n *Network) BlackholeControlForAddr(addr netip.Addr) {
 	n.network.BlackholeControlForAddr(addr)
+}
+
+// PortMappings returns the router's unexpired port mappings, keyed by WAN
+// IP:port.
+func (n *Network) PortMappings() map[netip.AddrPort]PortMapping {
+	return n.network.portMappings()
 }
 
 // NetworkService is a service that can be added to a network.
@@ -452,21 +466,22 @@ func (s *Server) initFromConfig(c *Config) error {
 			conf.lanIP4 = netip.MustParsePrefix("192.168.0.0/24")
 		}
 		n := &network{
-			num:        conf.num,
-			s:          s,
-			mac:        conf.mac,
-			portmap:    conf.svcs.Contains(NATPMP), // TODO: expand network.portmap
-			wanIP6:     conf.wanIP6,
-			v4:         conf.lanIP4.IsValid(),
-			v6:         conf.wanIP6.IsValid(),
-			wanIP4:     conf.wanIP4,
-			lanIP4:     conf.lanIP4,
-			breakWAN4:  conf.breakWAN4,
-			latency:    conf.latency,
-			lossRate:   conf.lossRate,
-			nodesByIP4: map[netip.Addr]*node{},
-			nodesByMAC: map[MAC]*node{},
-			logf:       logger.WithPrefix(s.logf, fmt.Sprintf("[net-%v] ", conf.mac)),
+			num:             conf.num,
+			s:               s,
+			mac:             conf.mac,
+			svcs:            conf.svcs.Clone(),
+			wanIP6:          conf.wanIP6,
+			v4:              conf.lanIP4.IsValid(),
+			v6:              conf.wanIP6.IsValid(),
+			wanIP4:          conf.wanIP4,
+			lanIP4:          conf.lanIP4,
+			breakWAN4:       conf.breakWAN4,
+			latency:         conf.latency,
+			lossRate:        conf.lossRate,
+			portMapLifetime: conf.portMapLifetime,
+			nodesByIP4:      map[netip.Addr]*node{},
+			nodesByMAC:      map[MAC]*node{},
+			logf:            logger.WithPrefix(s.logf, fmt.Sprintf("[net-%v] ", conf.mac)),
 		}
 		netOfConf[conf] = n
 		s.networks.Add(n)

@@ -33,7 +33,7 @@ type packetEngine interface {
 	SetPeerConfigFunc(func(key.NodePublic) (wgcfg.PeerConfig, bool))
 	SetRouteFunc(func(netip.Addr) (key.NodePublic, bool))
 	SetPolicy(func(key.NodePublic) bool, func(key.NodePublic, netip.Addr) bool)
-	SetSessionCallback(func(key.NodePublic, PeerWireGuardState))
+	SetSessionCallback(func(key.NodePublic, device.PeerSessionInfo))
 	CarrierSessionChanged([32]byte, wgtransport.SessionState)
 	SyncPeer(key.NodePublic, wgcfg.PeerConfig)
 	RemovePeer(key.NodePublic)
@@ -73,10 +73,10 @@ func (p *wgPacketEngine) SetRouteFunc(fn func(netip.Addr) (key.NodePublic, bool)
 }
 func (p *wgPacketEngine) SetPolicy(func(key.NodePublic) bool, func(key.NodePublic, netip.Addr) bool) {
 }
-func (p *wgPacketEngine) SetSessionCallback(fn func(key.NodePublic, PeerWireGuardState)) {
-	p.dev.SetSessionStateFunc(func(k device.NoisePublicKey, s device.PeerSessionState) {
+func (p *wgPacketEngine) SetSessionCallback(fn func(key.NodePublic, device.PeerSessionInfo)) {
+	p.dev.SetSessionStateFunc(func(k device.NoisePublicKey, si device.PeerSessionInfo) {
 		if fn != nil {
-			fn(keyFromRaw(k), peerWireGuardStateFromDevice(s))
+			fn(keyFromRaw(k), si)
 		}
 	})
 }
@@ -85,6 +85,7 @@ func (p *wgPacketEngine) SyncPeer(k key.NodePublic, conf wgcfg.PeerConfig) {
 	if peer, ok := p.dev.LookupActivePeer(k.Raw32()); ok {
 		peer.SetPresharedKey(conf.PresharedKey)
 		peer.SetAllowedIPs(conf.AllowedIPs)
+		peer.SetHybridHandshake(conf.Hybrid)
 	}
 }
 func (p *wgPacketEngine) RemovePeer(k key.NodePublic) { p.dev.RemovePeer(k.Raw32()) }
@@ -167,12 +168,14 @@ func (p *ipPacketEngine) SetPolicy(auth func(key.NodePublic) bool, src func(key.
 	}
 	p.dev.SetPolicy(policy)
 }
-func (p *ipPacketEngine) SetSessionCallback(fn func(key.NodePublic, PeerWireGuardState)) {
+func (p *ipPacketEngine) SetSessionCallback(fn func(key.NodePublic, device.PeerSessionInfo)) {
 	if fn == nil {
 		p.dev.SetStateCallback(nil)
 		return
 	}
-	p.dev.SetStateCallback(func(k [32]byte, s wgtransport.SessionState) { fn(keyFromRaw(k), PeerWireGuardState(s)) })
+	p.dev.SetStateCallback(func(k [32]byte, s wgtransport.SessionState) {
+		fn(keyFromRaw(k), device.PeerSessionInfo{State: device.PeerSessionState(s)})
+	})
 }
 func (p *ipPacketEngine) CarrierSessionChanged(k [32]byte, s wgtransport.SessionState) {
 	p.dev.SessionChanged(k, s)

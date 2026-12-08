@@ -43,12 +43,17 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	"golang.org/x/net/proxy"
+	"golang.org/x/tools/go/packages"
 
 	"tailscale.com/cmd/testwrapper/flakytest"
+	"tailscale.com/feature"
+	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/feature/featuretags"
 	"tailscale.com/internal/client/tailscale"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/memnet"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
@@ -610,7 +615,9 @@ func TestDialThroughExitNode(t *testing.T) {
 	// Ping to make sure the connection is up.
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()
-	must.Get(lc2.Ping(pingCtx, s1ip, tailcfg.PingTSMP))
+	if _, err := lc2.Ping(pingCtx, s1ip, tailcfg.PingTSMP); err != nil {
+		t.Fatalf("TSMP ping s2 -> s1: %v", err)
+	}
 
 	must.Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
@@ -833,6 +840,42 @@ func TestTailscaleIPs(t *testing.T) {
 	}
 }
 
+// TestSystemDial verifies that Server.SystemDial carries the control
+// connection, by serving control only on an in-memory listener.
+func TestSystemDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	_, control := startControl(t)
+
+	// Nothing listens on this host port, so control is only reachable
+	// via SystemDial.
+	const controlAddr = "127.0.0.1:1"
+	ln := memnet.Listen(controlAddr)
+	defer ln.Close()
+	go http.Serve(ln, control)
+
+	s := &Server{
+		Dir:        t.TempDir(),
+		ControlURL: "http://" + controlAddr,
+		Hostname:   "s1",
+		Store:      new(mem.Store),
+		Ephemeral:  true,
+		SystemDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == controlAddr {
+				return ln.Dial(ctx, network, addr)
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	defer s.Close()
+
+	if _, err := s.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestListenerCleanup is a regression test to verify that s.Close doesn't
 // deadlock if a listener is still open.
 func TestListenerCleanup(t *testing.T) {
@@ -926,7 +969,26 @@ func TestStartStopStartGetsSameIP(t *testing.T) {
 	}
 }
 
+func TestServeUnavailable(t *testing.T) {
+	if buildfeatures.HasServe {
+		t.Skip("requires ts_omit_serve")
+	}
+
+	// Neither call should try to start the server when Serve is omitted.
+	s := &Server{}
+	s.initOnce.Do(func() { s.initErr = errors.New("unexpected server startup") })
+	if ln, err := s.ListenFunnel("tcp", ":443"); ln != nil || !errors.Is(err, feature.ErrUnavailable) {
+		t.Errorf("ListenFunnel = %v, %v; want nil, %v", ln, err, feature.ErrUnavailable)
+	}
+	if ln, err := s.ListenService("svc:test", ServiceModeTCP{Port: 80}); ln != nil || !errors.Is(err, feature.ErrUnavailable) {
+		t.Errorf("ListenService = %v, %v; want nil, %v", ln, err, feature.ErrUnavailable)
+	}
+}
+
 func TestFunnel(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 	ctx, dialCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer dialCancel()
 
@@ -1010,6 +1072,9 @@ func TestFunnel(t *testing.T) {
 // after itself when closed. Specifically, changes made to the serve config
 // should be cleared.
 func TestFunnelClose(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 
 	marshalServeConfig := func(t *testing.T, sc ipn.ServeConfigView) string {
 		t.Helper()
@@ -1195,6 +1260,9 @@ func setUpServiceState(t *testing.T, name, ip string, host, client *Server,
 }
 
 func TestListenService(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 
 	type dialFn func(context.Context, string, string) (net.Conn, error)
 
@@ -1590,6 +1658,9 @@ func TestListenService(t *testing.T) {
 }
 
 func TestListenServiceClose(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 	const serviceName = "svc:foo"
 
 	diffServeConfig := func(a, b ipn.ServeConfigView) string {
@@ -1940,7 +2011,7 @@ func testPingPeerLearnedViaDelta(t *testing.T, pt tailcfg.PingType) {
 
 	// Snapshot s2's node-as-seen-by-control and inject it into s1's
 	// stream as a PeersChanged delta.
-	s2Node := control.Node(s2Key)
+	s2Node := controlNodeReachable(t, control, s2Key)
 	if !control.AddRawMapResponse(s1Key, &tailcfg.MapResponse{
 		PeersChanged: []*tailcfg.Node{s2Node},
 	}) {
@@ -2031,7 +2102,7 @@ func TestPingSubnetRouteOfDeltaPeer(t *testing.T) {
 
 	// Inject s2 into s1 as a PeersChanged delta with the subnet route
 	// in AllowedIPs.
-	s2Node := control.Node(s2Key)
+	s2Node := controlNodeReachable(t, control, s2Key)
 	s2Node.PrimaryRoutes = []netip.Prefix{subnetPrefix}
 	s2Node.AllowedIPs = append(s2Node.AllowedIPs, subnetPrefix)
 	if !control.AddRawMapResponse(s1Key, &tailcfg.MapResponse{
@@ -2778,6 +2849,32 @@ func waitForPeerReachable(t *testing.T, s *Server, peer key.NodePublic) {
 	}
 }
 
+// controlNodeReachable polls control until its record of the node with the
+// given key has a non-zero HomeDERP and endpoints, and returns that record.
+//
+// Tests that hand-craft MapResponse deltas from a control snapshot need this;
+// [startServer] only waits for the node's local DERP connection, and the node
+// may not have reported its HomeDERP and endpoints to control yet.
+func controlNodeReachable(t *testing.T, control *testcontrol.Server, k key.NodePublic) *tailcfg.Node {
+	t.Helper()
+	var n *tailcfg.Node
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		n = control.Node(k)
+		switch {
+		case n == nil:
+			return fmt.Errorf("node %v not in control", k.ShortString())
+		case n.HomeDERP == 0:
+			return fmt.Errorf("node %v: no HomeDERP in control", k.ShortString())
+		case len(n.Endpoints) == 0:
+			return fmt.Errorf("node %v: no endpoints in control", k.ShortString())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // setupTwoClientTest creates two tsnet servers for testing.
 // If useTUN is true, s2 uses a chanTUN; otherwise it uses netstack only.
 func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
@@ -2828,7 +2925,9 @@ func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
 
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()
-	must.Get(lc1.Ping(pingCtx, s2ip4, tailcfg.PingTSMP))
+	if _, err := lc1.Ping(pingCtx, s2ip4, tailcfg.PingTSMP); err != nil {
+		t.Fatalf("TSMP ping s1 -> s2: %v", err)
+	}
 
 	return &listenTest{
 		control: control,
@@ -3532,6 +3631,7 @@ func TestDeps(t *testing.T) {
 			"tailscale.com/feature/bird":                    "tsnet should not depend on BIRD integration",
 			"tailscale.com/feature/captiveportal":           "tsnet apps don't need captive portal detection; import it explicitly if desired",
 			"tailscale.com/feature/clientupdate":            "tsnet should not depend on feature/clientupdate",
+			"tailscale.com/feature/derpwebsocket":           "tsnet apps don't need DERP-over-WebSocket fallback; import it explicitly if desired",
 			"tailscale.com/feature/dnsresolvecache":         "tsnet apps don't persist DNS resolutions to disk by default; import it explicitly if desired",
 			"tailscale.com/feature/remoteconfig":            "tsnet should not depend on feature/remoteconfig",
 			"tailscale.com/feature/syspolicy":               "tsnet should not depend on syspolicy",
@@ -3547,6 +3647,72 @@ func TestDeps(t *testing.T) {
 			}
 		},
 	}.Check(t)
+}
+
+// TestTypeCheckFeatureSets verifies that tsnet type-checks with only
+// [featuretags.TSNetMin] and with a few other plausible feature sets.
+// It type-checks from source rather than compiling, which is many
+// times faster and doesn't depend on a warm build cache.
+func TestTypeCheckFeatureSets(t *testing.T) {
+	// minTags returns the build tags for a tsnet build with only the
+	// features in keep plus [featuretags.TSNetMin].
+	minTags := func(keep ...featuretags.FeatureTag) string {
+		return strings.Join(featuretags.MinTags(append(keep, featuretags.TSNetMin...)...), ",")
+	}
+	// withoutTags returns the build tags for a default build without
+	// the features in remove or anything that depends on them.
+	withoutTags := func(remove ...featuretags.FeatureTag) string {
+		var tags []string
+		for _, ft := range remove {
+			for dep := range featuretags.RequiredBy(ft) {
+				tags = append(tags, dep.OmitTag())
+			}
+		}
+		slices.Sort(tags)
+		return strings.Join(slices.Compact(tags), ",")
+	}
+
+	allPlatforms := []string{"linux/amd64", "darwin/arm64", "windows/amd64", "android/arm64"}
+	linuxOnly := []string{"linux/amd64"}
+	tests := []struct {
+		name      string
+		platforms []string
+		tags      string
+	}{
+		{"min", allPlatforms, minTags()},
+		{"min+acme+serve", linuxOnly, minTags("acme", "serve")},
+		{"min+nattraversal+portmapper", linuxOnly, minTags("nattraversal", "portmapper")},
+		{"no-serve", linuxOnly, withoutTags("serve")},
+	}
+	// Each load type-checks hundreds of packages, std included, using
+	// all CPUs, so running more than a couple at once only adds memory.
+	sem := make(chan bool, 2)
+	for _, tt := range tests {
+		for _, plat := range tt.platforms {
+			goos, goarch, _ := strings.Cut(plat, "/")
+			t.Run(tt.name+"/"+goos, func(t *testing.T) {
+				t.Parallel()
+				sem <- true
+				defer func() { <-sem }()
+				pkgs, err := packages.Load(&packages.Config{
+					Mode:       packages.NeedName | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedSyntax,
+					BuildFlags: []string{"-tags=" + tt.tags},
+					Env:        append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0"),
+				}, "tailscale.com/tsnet")
+				if err != nil {
+					t.Fatal(err)
+				}
+				packages.Visit(pkgs, nil, func(p *packages.Package) {
+					for _, e := range p.Errors {
+						t.Error(e)
+					}
+				})
+				if t.Failed() {
+					t.Logf("tags: %s", tt.tags)
+				}
+			})
+		}
+	}
 }
 
 func TestResolveAuthKey(t *testing.T) {

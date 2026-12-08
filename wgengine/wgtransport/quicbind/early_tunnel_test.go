@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/http3"
 	"tailscale.com/wgengine/wgtransport/nodeauth"
 )
 
@@ -111,6 +112,41 @@ func TestEarlyTunnelRefusedResendsFirstFlight(t *testing.T) {
 	}
 	// The full handshake replenished the ticket; the next resumption is early.
 	waitTicket(t, client.clientSessionCache(pair.keys[1].Public().Raw32()))
+}
+
+func TestEarlyTunnelRequiresRememberedSettings(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		settings *http3.Settings
+	}{
+		{"missing", nil},
+		{"CONNECT disabled", &http3.Settings{EnableDatagrams: true}},
+		{"datagrams disabled", &http3.Settings{EnableExtendedConnect: true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pair, p, send, receive := resumablePair(t)
+			cache := pair.backends[0].clientSessionCache(pair.keys[1].Public().Raw32())
+			cache.mu.Lock()
+			hasTicket := cache.ticket != nil
+			cache.mu.Unlock()
+			if !hasTicket {
+				t.Fatal("test requires an authenticated 0-RTT ticket")
+			}
+			cache.settings.Store(test.settings)
+			packet := []byte("send after a full authenticated CONNECT")
+			send(packet)
+			if got := receive(); !bytes.Equal(got, packet) {
+				t.Fatalf("fallback packet changed: %q", got)
+			}
+			s, err := p.getSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.q.ConnectionState().Used0RTT || s.q.ConnectionState().TLS.DidResume || s.dgram.(*http3Channel).confirmed != nil {
+				t.Fatal("ticket alone enabled an early tunnel without remembered capabilities")
+			}
+		})
+	}
 }
 
 type blockedEarlyBatch struct {

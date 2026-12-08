@@ -65,9 +65,10 @@ type peer struct {
 type endpointBox struct{ ep conn.Endpoint }
 
 // Device is a single-owner, batched TUN<->authenticated-datagram pump. A native
-// mode never constructs this type. Exactly one engine owns TUN.Read, avoiding
-// competing WG and QUIC readers. Calls Write, not InjectInbound*, so Tailscale's
-// ACL, NAT, jailed-peer filtering, netstack dispatch and capture still execute.
+// mode never constructs this type. Exactly one engine owns all TUN queues,
+// avoiding competing WG and QUIC readers. Calls Write, not InjectInbound*, so
+// Tailscale's ACL, NAT, jailed-peer filtering, netstack dispatch and capture
+// still execute.
 type Device struct {
 	tun             tun.Device
 	bind            conn.Bind
@@ -249,8 +250,11 @@ func (d *Device) Up() error {
 		d.workers.Add(1)
 		go d.receive(fn)
 	}
-	d.workers.Add(1)
-	go d.transmit()
+	// Wrapper queues also include injected netstack and control packets.
+	for _, q := range tun.QueuesOf(d.tun) {
+		d.workers.Add(1)
+		go d.transmit(q)
+	}
 	return nil
 }
 func (d *Device) Close() {
@@ -270,7 +274,7 @@ func (d *Device) Close() {
 }
 func (d *Device) failed() { go d.Close() }
 
-func (d *Device) transmit() {
+func (d *Device) transmit(q tun.Queue) {
 	defer d.workers.Done()
 	count := d.tun.BatchSize()
 	slab := make([]byte, 2*(1<<16-1))
@@ -296,7 +300,7 @@ func (d *Device) transmit() {
 		batch = batch[:0]
 	}
 	for {
-		n, err := d.tun.Read(slab, packets)
+		n, err := q.Read(slab, packets)
 		if err != nil {
 			select {
 			case <-d.stop:

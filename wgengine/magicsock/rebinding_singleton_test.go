@@ -48,8 +48,9 @@ func (c *singletonTestConn) WriteToUDPAddrPort(p []byte, a netip.AddrPort) (int,
 }
 func installSingletonTestConn(c *RebindingUDPConn, p nettype.PacketConn) {
 	c.mu.Lock()
-	c.pconn = p
-	c.pconnAtomic.Store(&p)
+	g := socketGroup{conns: []nettype.PacketConn{p}, bound: 1}
+	c.group = g
+	c.groupAtomic.Store(&g)
 	c.mu.Unlock()
 }
 func TestRebindingSingletonAvoidsBatchSetup(t *testing.T) {
@@ -64,7 +65,7 @@ func TestRebindingSingletonAvoidsBatchSetup(t *testing.T) {
 			}
 			payload := []byte{0x40, 1, 2, 3, 4, 5}
 			buf := append(make([]byte, 8), payload...)
-			if err := c.WriteWireGuardBatchTo([][]byte{buf}, addr, 8); err != nil {
+			if err := c.WriteWireGuardBatchTo(0, [][]byte{buf}, addr, 8); err != nil {
 				t.Fatal(err)
 			}
 			if socket.singles != 1 || socket.batches != 0 || socket.destination != addr.ap {
@@ -81,13 +82,13 @@ func TestRebindingSingletonAvoidsBatchSetup(t *testing.T) {
 			} else if !bytes.Equal(socket.payload, payload) {
 				t.Fatal("headroom was sent on direct path")
 			}
-			if err := c.WriteWireGuardBatchTo([][]byte{buf, buf}, addr, 8); err != nil {
+			if err := c.WriteWireGuardBatchTo(0, [][]byte{buf, buf}, addr, 8); err != nil {
 				t.Fatal(err)
 			}
 			if socket.batches != 1 {
 				t.Fatal("multi-packet send lost batching")
 			}
-			if c.WriteWireGuardBatchTo([][]byte{buf}, addr, 0) == nil {
+			if c.WriteWireGuardBatchTo(0, [][]byte{buf}, addr, 0) == nil {
 				t.Fatal("invalid offset accepted")
 			}
 		}
@@ -100,14 +101,14 @@ func TestRebindingSingletonRetryAndErrors(t *testing.T) {
 	old.beforeWrite = func() { installSingletonTestConn(c, next) }
 	installSingletonTestConn(c, old)
 	addr := epAddr{ap: netip.MustParseAddrPort("192.0.2.1:12345")}
-	if err := c.WriteWireGuardBatchTo([][]byte{append(make([]byte, 8), 1, 2, 3)}, addr, 8); err != nil {
+	if err := c.WriteWireGuardBatchTo(0, [][]byte{append(make([]byte, 8), 1, 2, 3)}, addr, 8); err != nil {
 		t.Fatal(err)
 	}
 	if old.singles != 1 || next.singles != 1 || !bytes.Equal(next.payload, []byte{1, 2, 3}) {
 		t.Fatal("rebind lost/duplicated payload")
 	}
 	next.err = net.ErrClosed
-	if err := c.WriteWireGuardBatchTo([][]byte{make([]byte, 9)}, addr, 8); !errors.Is(err, net.ErrClosed) {
+	if err := c.WriteWireGuardBatchTo(0, [][]byte{make([]byte, 9)}, addr, 8); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("write error hidden: %v", err)
 	}
 }

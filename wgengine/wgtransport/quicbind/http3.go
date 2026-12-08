@@ -338,10 +338,7 @@ func (g *generation) handleHTTP3(w http.ResponseWriter, r *http.Request) {
 	if err := http.NewResponseController(w).Flush(); err != nil {
 		return
 	}
-	stream, err := w.(http3.HTTPStreamer).HTTPStream()
-	if err != nil {
-		return
-	}
+	stream := w.(http3.HTTPStreamer).HTTPStream()
 	if !resumeRequest && g.b.factory.cfg.AutoTrust {
 		_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
 		if err := readNodeFinished(stream, requestProof.handshake, "initiator finished v2"); err != nil || !p.stampValid(*attempt) {
@@ -522,7 +519,7 @@ func (p *peer) openHTTP3Context(parent context.Context, q *quic.Conn, setup *con
 	}
 	fragments := response.Header.Get(fragmentHeaderName) == fragmentHeaderValue && len(response.Header.Values(fragmentHeaderName)) == 1
 	channel := newHTTP3Channel(p.g, q, stream, stream, fragments)
-	p.g.b.clientSessionCache(p.cfg.key).remember(response.Header, fragments)
+	p.g.b.clientSessionCache(p.cfg.key).remember(response.Header, fragments, client.Settings())
 	if p.g.b.factory.cfg.AutoTrust {
 		if err := writeNodeFinished(stream, requestProof.handshake, "initiator finished v2"); err != nil {
 			return nil, err

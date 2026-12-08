@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -96,6 +97,7 @@ const (
 	ReasonAWSConfigInvalid       = "AWSConfigInvalid"
 	ReasonStaticEndpointsInvalid = "StaticEndpointsInvalid"
 	ReasonTailnetUnavailable     = "TailnetUnavailable"
+	ReasonProxyClassNotReady     = "ProxyClassNotReady"
 	ReasonReady                  = "PeerRelayReady"
 )
 
@@ -248,6 +250,22 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		return reconcile.Result{}, nil
 	}
 
+	pc, err := r.getProxyClass(ctx, pr)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	// The ProxyClass watch re-enqueues this PeerRelay once the ProxyClass becomes ready.
+	if pc != nil && !operatorutils.ProxyClassIsReady(pc) {
+		message := fmt.Sprintf("ProxyClass %q is not yet in a ready state, waiting...", pc.Name)
+		logger.Info(message)
+		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonProxyClassNotReady, message, r.clock, logger)
+		if err := r.Status().Update(ctx, pr); err != nil {
+			return reconcile.Result{}, fmt.Errorf("failed to update PeerRelay status for %q: %w", pr.Name, err)
+		}
+		return reconcile.Result{}, nil
+	}
+
 	for i := int32(0); i < replicas; i++ {
 		desired := r.peerRelayService(pr, i)
 		if err := r.ensureService(ctx, logger, desired); err != nil {
@@ -279,9 +297,17 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		}
 	}
 
-	ss, err := r.ensureStatefulSet(ctx, logger, pr, replicas)
+	if err = r.ensureRBAC(ctx, pr, replicas); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to create or update RBAC for PeerRelay %q: %w", pr.Name, err)
+	}
+
+	ss, err := r.ensureStatefulSet(ctx, logger, pr, replicas, pc)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to apply StatefulSet for PeerRelay %q: %w", pr.Name, err)
+	}
+
+	if err = tailscaled.EnsureMetricsResources(ctx, r.Client, logger, r.metricsOptions(pr), pc); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to apply metrics resources for PeerRelay %q: %w", pr.Name, err)
 	}
 
 	if err = r.deleteDevicesFrom(ctx, logger, pr, replicas); err != nil {
@@ -304,8 +330,15 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	return reconcile.Result{}, nil
+	// Keep re-resolving once ready. A cloud publishes DNS records for a new load balancer over several minutes,
+	// one address family or zone at a time, and nothing in the cluster changes when a record lands, so without
+	// a periodic pass whatever subset the first lookup returned would be advertised for good.
+	return reconcile.Result{RequeueAfter: ReadyResyncInterval}, nil
 }
+
+// ReadyResyncInterval is how often a ready PeerRelay is reconciled to pick up load balancer addresses that DNS
+// started returning after the endpoints were last published.
+const ReadyResyncInterval = 5 * time.Minute
 
 func peerRelayReady(pr *tsapi.PeerRelay) bool {
 	for _, c := range pr.Status.Conditions {
@@ -482,8 +515,16 @@ func (r *Reconciler) delete(ctx context.Context, logger *zap.SugaredLogger, pr *
 		return reconcile.Result{}, fmt.Errorf("failed to delete config Secrets for PeerRelay %q: %w", pr.Name, err)
 	}
 
+	if err := r.deleteRBAC(ctx, pr); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to delete RBAC for PeerRelay %q: %w", pr.Name, err)
+	}
+
 	if err := r.deleteServicesFrom(ctx, logger, pr, 0); err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to delete Services for PeerRelay %q: %w", pr.Name, err)
+	}
+
+	if err := tailscaled.EnsureMetricsResourcesDeleted(ctx, r.Client, r.metricsOptions(pr)); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to delete metrics resources for PeerRelay %q: %w", pr.Name, err)
 	}
 
 	if err := reconciler.ClearFinalizer(ctx, r.Client, pr, reconciler.Finalizer); err != nil {
@@ -590,21 +631,41 @@ func (r *Reconciler) deleteConfigSecretsFrom(ctx context.Context, logger *zap.Su
 	return nil
 }
 
-func (r *Reconciler) ensureStatefulSet(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, replicas int32) (*appsv1.StatefulSet, error) {
-	pc, err := r.getProxyClass(ctx, pr)
-	if err != nil {
-		return nil, err
+// ensureRBAC gives the PeerRelay its own ServiceAccount, and a Role that only grants access to its state Secrets.
+func (r *Reconciler) ensureRBAC(ctx context.Context, pr *tsapi.PeerRelay, replicas int32) error {
+	opts := tailscaled.RBACOptions{
+		Name:      resourceName(pr.Name),
+		Namespace: r.tailscaleNamespace,
+		Labels:    peerRelayLabels(pr.Name),
+	}
+	for i := range replicas {
+		opts.SecretNames = append(opts.SecretNames, replicaName(pr.Name, i))
 	}
 
+	return tailscaled.EnsureRBAC(ctx, r.Client, opts)
+}
+
+// deleteRBAC deletes the ServiceAccount, Role and RoleBinding that ensureRBAC created.
+func (r *Reconciler) deleteRBAC(ctx context.Context, pr *tsapi.PeerRelay) error {
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		if err := r.DeleteAllOf(ctx, obj, client.InNamespace(r.tailscaleNamespace), client.MatchingLabels(peerRelayLabels(pr.Name))); err != nil {
+			return fmt.Errorf("failed to delete %T: %w", obj, err)
+		}
+	}
+
+	return nil
+}
+
+func (r *Reconciler) ensureStatefulSet(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, replicas int32, pc *tsapi.ProxyClass) (*appsv1.StatefulSet, error) {
 	desired := r.peerRelayStatefulSet(pr, replicas, pc)
 
 	logger.Debugf("applying StatefulSet %q", desired.Name)
-	if err = r.Patch(ctx, desired, client.Apply, fieldOwner, client.ForceOwnership); err != nil {
+	if err := r.Patch(ctx, desired, client.Apply, fieldOwner, client.ForceOwnership); err != nil {
 		return nil, fmt.Errorf("failed to apply StatefulSet: %w", err)
 	}
 
 	var current appsv1.StatefulSet
-	if err = r.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, &current); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, &current); err != nil {
 		return nil, fmt.Errorf("failed to get StatefulSet: %w", err)
 	}
 

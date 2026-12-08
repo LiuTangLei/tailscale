@@ -324,6 +324,11 @@ func ValidateNotifyWatchOpt(mask NotifyWatchOpt) error {
 	return nil
 }
 
+// NodeGUIVisibility contains GUI presentation metadata for a node.
+type NodeGUIVisibility struct {
+	HideInGUI bool
+}
+
 // Notify is a communication from a backend (e.g. tailscaled) to a frontend
 // (cmd/tailscale, iOS, macOS, Win Tasktray).
 // In any given notification, any or all of these may be nil, meaning
@@ -378,6 +383,21 @@ type Notify struct {
 	// and [Notify.PeerChanges] messages, it lets a watcher stitch together
 	// a continuous view of node state without fetching the netmap.
 	InitialStatus *ipnstate.Status `json:",omitzero"`
+
+	// NodeGUIVisibility, when non-empty, lists the nodes that GUI clients
+	// should hide, keyed by stable node ID, among the nodes this Notify
+	// covers: all nodes if it carries [Notify.Policy] (initially and on
+	// policy change), or the peers in [Notify.PeersChanged] otherwise.
+	// Covered nodes absent from the map are visible, so a Notify carrying
+	// Policy replaces any previously received visibility state, while one
+	// carrying PeersChanged updates it for the changed peers only.
+	//
+	// It is populated for watchers that requested [NotifySysPolicyChanges];
+	// incremental updates additionally require [NotifyPeerChanges].
+	//
+	// This is presentation metadata only. Nodes remain present in status,
+	// peer notifications, and the underlying netmap.
+	NodeGUIVisibility map[tailcfg.StableNodeID]NodeGUIVisibility `json:",omitzero"`
 
 	// PeerChangedPatch, if non-empty, lists narrow per-field peer patches
 	// since the last Notify (currently Online, LastSeen, DERPHome,
@@ -571,6 +591,11 @@ type PeerState struct {
 	// so a later subscriber's initial snapshot reflects the true transition
 	// time rather than the subscription time.
 	PeerWireGuardStateAt time.Time
+
+	// Protocol is the protocol of the peer's WireGuard session,
+	// such as [ipnstate.ProtocolWireGuardV1TSPQHybridV1].
+	// It is only set in [PeerWireGuardStateEstablished].
+	Protocol string `json:",omitzero"`
 }
 
 func (n Notify) String() string {

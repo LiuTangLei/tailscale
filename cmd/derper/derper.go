@@ -77,8 +77,7 @@ var (
 	secretsURL      = flag.String("secrets-url", "", "SETEC server URL for secrets retrieval of mesh key")
 	secretPrefix    = flag.String("secrets-path-prefix", "prod/derp", "setec path prefix for \""+setecMeshKeyName+"\" secret for DERP mesh key")
 	secretsCacheDir = flag.String("secrets-cache-dir", defaultSetecCacheDir(), "directory to cache setec secrets in (required if --secrets-url is set)")
-	bootstrapDNS    = flag.String("bootstrap-dns-names", "", "optional comma-separated list of hostnames to make available at /bootstrap-dns")
-	unpublishedDNS  = flag.String("unpublished-bootstrap-dns-names", "", "optional comma-separated list of hostnames to make available at /bootstrap-dns and not publish in the list. If an entry contains a slash, the second part names a DNS record to poll for its TXT record with a `0` to `100` value for rollout percentage.")
+	bootstrapDNS    = flag.String("bootstrap-dns-names", "", "optional comma-separated list of hostnames to make available at /bootstrap-dns for Tailscale clients' fallback DNS; each must be one of Tailscale's own hostnames, which are the only ones clients ask for (see https://github.com/tailscale/tailscale/issues/21028)")
 
 	verifyClients    = flag.Bool("verify-clients", false, "verify clients to this DERP server through a local tailscaled instance.")
 	verifyClientURL  = flag.String("verify-client-url", "", "if non-empty, an admission controller URL for permitting client connections; see tailcfg.DERPAdmitClientRequest")
@@ -98,6 +97,12 @@ var (
 	tcpUserTimeout = flag.Duration("tcp-user-timeout", 15*time.Second, "TCP user timeout")
 	// tcpWriteTimeout is the timeout for writing to client TCP connections. It does not apply to mesh connections.
 	tcpWriteTimeout = flag.Duration("tcp-write-timeout", derpserver.DefaultTCPWiteTimeout, "TCP write timeout; 0 results in no timeout being set on writes")
+	// tcpSaveSyn enables TCP_SAVE_SYN on the listen socket (Linux only), so
+	// that the kernel retains a copy of each client's SYN packet on the
+	// accepted connections. The DERP server then reads each SYN with
+	// TCP_SAVED_SYN to recover the client's advertised MSS and publish it
+	// as a metric (see derpserver.SetTCPSaveSyn).
+	tcpSaveSyn = flag.Bool("tcp-save-syn", false, "whether to enable TCP_SAVE_SYN on the listen socket (Linux only), recovering each client's advertised TCP MSS from its saved SYN packet for metrics")
 
 	// ACE
 	flagACEEnabled = flag.Bool("ace", false, "whether to enable embedded ACE server [experimental + in-development as of 2025-09-12; not yet documented]")
@@ -167,6 +172,9 @@ func main() {
 		fmt.Println(version.Long())
 		return
 	}
+	if err := validateBootstrapDNSNames(); err != nil {
+		log.Fatal(err)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -200,6 +208,14 @@ func main() {
 		s.SetDisallowedAppNames(strings.Split(*disallowAppNames, ","))
 	}
 	s.SetTCPWriteTimeout(*tcpWriteTimeout)
+	if *tcpSaveSyn {
+		if runtime.GOOS == "linux" {
+			s.SetTCPSaveSyn(true)
+			log.Printf("derper: TCP_SAVE_SYN enabled; recovering client MSS from saved SYN packets")
+		} else {
+			log.Printf("derper: --tcp-save-syn is only supported on Linux; ignoring")
+		}
+	}
 	if *rateConfigPath != "" {
 		if err := s.LoadAndApplyRateConfig(*rateConfigPath); err != nil {
 			log.Fatalf("derper: loading rate config: %v", err)
@@ -325,7 +341,7 @@ func main() {
 	// keepalive counter, so the probe if unanswered will take effect promptly,
 	// this is less tolerant of high loss, but high loss is unexpected.
 	lc := net.ListenConfig{
-		Control:   ktimeout.UserTimeout(*tcpUserTimeout),
+		Control:   listenControlFunc(),
 		KeepAlive: *tcpKeepAlive,
 	}
 	// As of 2025-02-19, MPTCP does not support TCP_USER_TIMEOUT socket option
@@ -419,7 +435,9 @@ func main() {
 					// duration exceeds server's WriteTimeout".
 					WriteTimeout: 5 * time.Minute,
 				}
-				ln, err := lc.Listen(context.Background(), "tcp", port80srv.Addr)
+				httpLC := lc
+				httpLC.Control = ktimeout.UserTimeout(*tcpUserTimeout)
+				ln, err := httpLC.Listen(context.Background(), "tcp", port80srv.Addr)
 				if err != nil {
 					log.Fatal(err)
 				}
@@ -432,7 +450,7 @@ func main() {
 				}
 			}()
 		}
-		err = rateLimitedListenAndServeTLS(httpsrv, &lc)
+		err = rateLimitedListenAndServeTLS(httpsrv, &lc, s)
 	} else {
 		log.Printf("derper: serving on %s", *addr)
 		var ln net.Listener
@@ -440,10 +458,25 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		ln = newTCPSaveSynListener(ln, s)
+		defer ln.Close()
 		err = httpsrv.Serve(ln)
 	}
 	if err != nil && err != http.ErrServerClosed {
 		log.Fatalf("derper: %v", err)
+	}
+}
+
+// listenControlFunc returns the net.ListenConfig.Control function used by
+// derper's listeners: it composes ktimeout's TCP_USER_TIMEOUT with the
+// TCP_SAVE_SYN option from --tcp-save-syn (a no-op on non-Linux platforms).
+func listenControlFunc() func(network, address string, c syscall.RawConn) error {
+	userTimeoutControl := ktimeout.UserTimeout(*tcpUserTimeout)
+	return func(network, address string, c syscall.RawConn) error {
+		if err := userTimeoutControl(network, address, c); err != nil {
+			return err
+		}
+		return controlTCPSaveSyn(network, c)
 	}
 }
 
@@ -494,11 +527,12 @@ func defaultMeshPSKFile() string {
 	return ""
 }
 
-func rateLimitedListenAndServeTLS(srv *http.Server, lc *net.ListenConfig) error {
+func rateLimitedListenAndServeTLS(srv *http.Server, lc *net.ListenConfig, s *derpserver.Server) error {
 	ln, err := lc.Listen(context.Background(), "tcp", cmp.Or(srv.Addr, ":https"))
 	if err != nil {
 		return err
 	}
+	ln = newTCPSaveSynListener(ln, s)
 	rln := newRateLimitedListener(ln, rate.Limit(*acceptConnLimit), *acceptConnBurst)
 	expvar.Publish("tls_listener", rln.ExpVar())
 	defer rln.Close()
