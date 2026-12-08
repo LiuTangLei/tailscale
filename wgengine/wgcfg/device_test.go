@@ -162,6 +162,20 @@ func TestEffectiveAmneziaConfigRejectsInvalidEnvironment(t *testing.T) {
 	}
 }
 
+func TestEffectiveAmneziaConfigRejectsInvertedJunkRangeAfterEnv(t *testing.T) {
+	oldMin, oldMax := amneziaJMin, amneziaJMax
+	t.Cleanup(func() { amneziaJMin, amneziaJMax = oldMin, oldMax })
+	amneziaJMin = func() int { return 0 }
+	amneziaJMax = func() int { return 0 }
+	if _, err := amneziaUAPIConfig(ipn.AmneziaWGPrefs{JC: 1, JMin: 20}); err == nil || !strings.Contains(err.Error(), "JMin") {
+		t.Fatalf("resolved inverted range accepted: %v", err)
+	}
+	amneziaJMax = func() int { return 30 }
+	if got, err := EffectiveAmneziaConfig(ipn.AmneziaWGPrefs{JC: 1, JMin: 20}); err != nil || got.JMax != 30 {
+		t.Fatalf("valid environment completion rejected: max=%d, err=%v", got.JMax, err)
+	}
+}
+
 func TestAmneziaHeaderEnvironmentUint32(t *testing.T) {
 	headers := []string{"H1", "H2", "H3", "H4"}
 	for _, header := range headers {

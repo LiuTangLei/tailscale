@@ -212,6 +212,12 @@ func EffectiveAmneziaConfig(prefs ipn.AmneziaWGPrefs) (ipn.AmneziaWGPrefs, error
 	if err := ipn.ValidateAmneziaWGConfig(prefs); err != nil {
 		return ipn.AmneziaWGPrefs{}, err
 	}
+	// Zero values in persisted preferences may inherit environment settings.
+	// At this point both bounds are resolved and must agree with the device's
+	// UAPI validation before any part of the device configuration is changed.
+	if prefs.JMin > prefs.JMax {
+		return ipn.AmneziaWGPrefs{}, fmt.Errorf("JMin (%d) cannot be greater than JMax (%d)", prefs.JMin, prefs.JMax)
+	}
 	return prefs, nil
 }
 
