@@ -17,7 +17,7 @@ import subprocess
 import time
 
 WG = 'github.com/LiuTangLei/wireguard-go'
-WG_VERSION = 'v0.0.36'
+WG_VERSION = 'v0.0.37'
 QUIC = 'github.com/quic-go/quic-go'
 QUIC_FORK = 'github.com/LiuTangLei/quic-go'
 QUIC_VERSION = 'v0.66.0-quic.1'
@@ -54,7 +54,7 @@ def digest(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--tag', default='v1.106.4')
+    p.add_argument('--tag', default='v1.106.4-r1')
     p.add_argument('--source-ref', help='local ref when the upstream version tag is already present')
     p.add_argument('--jobs', type=int, default=2)
     a = p.parse_args()
@@ -65,7 +65,7 @@ def main() -> None:
     if out == root or root in out.parents:
         p.error('output must be outside the checkout')
     env = os.environ.copy()
-    env.update(GOWORK='off', GOFLAGS='', GOPROXY='https://proxy.golang.org', GOSUMDB='sum.golang.org', GONOPROXY='', GONOSUMDB='', GOPRIVATE='', CGO_ENABLED='0', GOMAXPROCS='3')
+    env.update(GOWORK='off', GOFLAGS='', GOPROXY='https://proxy.golang.org', GOSUMDB='sum.golang.org', GONOPROXY='', GONOSUMDB='', GOPRIVATE='', CGO_ENABLED='0', GOMAXPROCS='2')
     for k in ('GOOS', 'GOARCH', 'GOARM', 'GO386', 'GOAMD64', 'GOMIPS', 'GOMIPS64', 'TAGS', 'TS_USE_TOOLCHAIN'):
         env.pop(k, None)
     if command(['git', 'status', '--porcelain'], env).strip():
@@ -99,7 +99,7 @@ def main() -> None:
         'go_version': command(['go', 'version'], env).strip(),
         'dependency_mode': 'published Go modules; no local paths or overlays',
         'dependencies': {
-            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': '22c33f8f67e2ce740321f85230ab0a208368d34c'},
+            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': 'eb2a40a7867038956baf8104a075333714afe21b'},
             QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '57e26b5ee2b007a8ce6373173db08f676458c435'},
             UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': 'dcdd517fed827c06b310216bd1219b3e08a35741'},
         },
@@ -118,7 +118,7 @@ def main() -> None:
                      'TAGS': 'ts_apple_no_network_extension' if goos == 'darwin' else ''}
         if arch == 'arm':
             build_env['GOARM'] = '7'
-        command(['sh', './build_dist.sh', '-o', str(path), './cmd/' + name], build_env, timeout=900)
+        command(['sh', './build_dist.sh', '-p=1', '-o', str(path), './cmd/' + name], build_env, timeout=900)
         info = '\n'.join(command(['go', 'version', '-m', str(path)], env).splitlines()[1:])
         # The CLI is an API client and need not link either crypto engine.
         # Every daemon must link both exact published modules.

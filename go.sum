@@ -66,8 +66,8 @@ github.com/LiuTangLei/quic-go v0.66.0-quic.1 h1:UjmP9c1PkyRsyZb3Rgr5i3q5kKJZYXZB
 github.com/LiuTangLei/quic-go v0.66.0-quic.1/go.mod h1:QJL/uOTJBTBLV+Te20FaezjxsC3k6BLDV61N4KFQK54=
 github.com/LiuTangLei/utls v1.8.3-quic.1 h1:VIOXeUMITdHsnupn7s6Nm6HO+QfM6s6HNyyYTxkdqRs=
 github.com/LiuTangLei/utls v1.8.3-quic.1/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
-github.com/LiuTangLei/wireguard-go v0.0.36 h1:vTXwfynKDU2VjtQ6orpIx5L0q7dDQ+KGskq+W7vj58k=
-github.com/LiuTangLei/wireguard-go v0.0.36/go.mod h1:T1r2j7ro/1+9480fJ54RIihEU0r/F31A3dAxt19dltA=
+github.com/LiuTangLei/wireguard-go v0.0.37 h1:1Gt+ioIHCNc339buc07mCuJAhgWD9wWLRdcNhCWdtVw=
+github.com/LiuTangLei/wireguard-go v0.0.37/go.mod h1:T1r2j7ro/1+9480fJ54RIihEU0r/F31A3dAxt19dltA=
 github.com/MakeNowJust/heredoc v1.0.0 h1:cXCdzVdstXyiTqTvfqk9SDHpKNjxuom+DOlyEeQ4pzQ=
 github.com/MakeNowJust/heredoc v1.0.0/go.mod h1:mG5amYoWBHf8vpLOuehzbGGw0EHxpZZ6lCpQ4fNJ8LE=
 github.com/Masterminds/goutils v1.1.1 h1:5nUrii3FMTL5diU80unEVvNevw1nH4+ZV4DSLVJLSYI=

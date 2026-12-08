@@ -113,14 +113,14 @@ func TestMultiGlobalAddressMapping(t *testing.T) {
 	}
 }
 
-func TestSTUNResponseProvesCanSend(t *testing.T) {
+func TestSTUNMappingAloneDoesNotProveCanSend(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		addr string
-		got  func(*Report) bool
+		got  func(*Report) netip.AddrPort
 	}{
-		{"IPv4", "192.0.2.1:1234", func(r *Report) bool { return r.IPv4CanSend }},
-		{"IPv6", "[2001:db8::1]:1234", func(r *Report) bool { return r.IPv6CanSend }},
+		{"IPv4", "192.0.2.1:1234", func(r *Report) netip.AddrPort { return r.GlobalV4 }},
+		{"IPv6", "[2001:db8::1]:1234", func(r *Report) netip.AddrPort { return r.GlobalV6 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rs := &reportState{
@@ -128,8 +128,11 @@ func TestSTUNResponseProvesCanSend(t *testing.T) {
 				report: newReport(),
 			}
 			rs.addNodeLatency(&tailcfg.DERPNode{RegionID: 1}, netip.MustParseAddrPort(test.addr), time.Millisecond)
-			if !test.got(rs.report) {
-				t.Errorf("STUN response from %v did not set %sCanSend", test.addr, test.name)
+			if got, want := test.got(rs.report), netip.MustParseAddrPort(test.addr); got != want {
+				t.Errorf("STUN mapping = %v, want %v", got, want)
+			}
+			if rs.report.IPv4CanSend || rs.report.IPv6CanSend {
+				t.Errorf("mapped address %v alone does not prove the sending family", test.addr)
 			}
 		})
 	}
