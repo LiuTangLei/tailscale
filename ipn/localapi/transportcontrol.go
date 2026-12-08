@@ -10,23 +10,24 @@ import (
 	"net/http"
 
 	"tailscale.com/ipn"
+	"tailscale.com/util/httpm"
 	"tailscale.com/wgengine/transportprofile"
 )
 
 func (h *Handler) servePacketTransport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+	if r.Method != httpm.GET && r.Method != httpm.POST {
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if (r.Method == http.MethodGet && !h.PermitRead && !h.PermitWrite) || (r.Method == http.MethodPost && !h.PermitWrite) {
+	if (r.Method == httpm.GET && !h.PermitRead && !h.PermitWrite) || (r.Method == httpm.POST && !h.PermitWrite) {
 		http.Error(w, "transport configuration access denied", http.StatusForbidden)
 		return
 	}
 	var status ipn.TransportControlStatus
 	var err error
-	if r.Method == http.MethodGet {
+	if r.Method == httpm.GET {
 		status, err = h.b.TransportStatus()
 	} else {
 		var req ipn.TransportControlRequest
@@ -58,8 +59,8 @@ func (h *Handler) servePacketTransport(w http.ResponseWriter, r *http.Request) {
 // snapshot used by tsnet. Inspection never stages a profile or restarts an engine.
 func (h *Handler) servePacketTransportDiagnostics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	if r.Method != httpm.GET {
+		w.Header().Set("Allow", httpm.GET)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}

@@ -15,6 +15,8 @@ import (
 
 	quic "github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+
+	"tailscale.com/util/httpm"
 )
 
 const tcpStreamsHeader = "Connect-IP-TCP-Streams"
@@ -100,7 +102,7 @@ func (b *Backend) DialTCPStream(ctx context.Context, key [32]byte, dst netip.Add
 		return nil, err
 	}
 	u := &url.URL{Scheme: "https", Host: dst.String()}
-	req := &http.Request{Method: http.MethodConnect, Host: dst.String(), URL: u, Header: make(http.Header)}
+	req := &http.Request{Method: httpm.CONNECT, Host: dst.String(), URL: u, Header: make(http.Header)}
 	if err := stream.SendRequestHeader(req); err != nil {
 		return abort(err)
 	}

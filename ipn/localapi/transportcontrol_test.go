@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"tailscale.com/util/httpm"
 )
 
 func TestPacketTransportPermissionAndBody(t *testing.T) {
@@ -16,12 +18,12 @@ func TestPacketTransportPermissionAndBody(t *testing.T) {
 		read, write  bool
 		want         int
 	}{
-		{http.MethodGet, "", false, false, 403},
-		{http.MethodPost, `{"action":"mode"}`, true, false, 403},
-		{http.MethodDelete, "", true, true, 405},
-		{http.MethodPost, `{"action":"prepare","private_key":"secret"}`, true, true, 400},
-		{http.MethodPost, `{"action":"prepare"}{"action":"mode"}`, true, true, 400},
-		{http.MethodPost, strings.Repeat("x", 17<<10), true, true, 400},
+		{httpm.GET, "", false, false, 403},
+		{httpm.POST, `{"action":"mode"}`, true, false, 403},
+		{httpm.DELETE, "", true, true, 405},
+		{httpm.POST, `{"action":"prepare","private_key":"secret"}`, true, true, 400},
+		{httpm.POST, `{"action":"prepare"}{"action":"mode"}`, true, true, 400},
+		{httpm.POST, strings.Repeat("x", 17<<10), true, true, 400},
 	} {
 		t.Run(tc.method+tc.body[:min(len(tc.body), 15)], func(t *testing.T) {
 			h := &Handler{PermitRead: tc.read, PermitWrite: tc.write}
@@ -44,9 +46,9 @@ func TestPacketTransportDiagnosticsPermissionAndMethod(t *testing.T) {
 		read, write bool
 		want        int
 	}{
-		{http.MethodGet, false, false, http.StatusForbidden},
-		{http.MethodPost, true, true, http.StatusMethodNotAllowed},
-		{http.MethodDelete, true, true, http.StatusMethodNotAllowed},
+		{httpm.GET, false, false, http.StatusForbidden},
+		{httpm.POST, true, true, http.StatusMethodNotAllowed},
+		{httpm.DELETE, true, true, http.StatusMethodNotAllowed},
 	} {
 		h := &Handler{PermitRead: tc.read, PermitWrite: tc.write}
 		w := httptest.NewRecorder()

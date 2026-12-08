@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
+
+	"tailscale.com/util/httpm"
 )
 
 func TestFillPatternAcrossChunkBoundaries(t *testing.T) {
@@ -36,7 +38,7 @@ func TestFillPatternAcrossChunkBoundaries(t *testing.T) {
 
 func TestBenchDownloadAndUploadHandlers(t *testing.T) {
 	size := 128 << 10
-	getReq := httptest.NewRequest(http.MethodGet, "/bench-download?bytes="+strconv.Itoa(size), nil)
+	getReq := httptest.NewRequest(httpm.GET, "/bench-download?bytes="+strconv.Itoa(size), nil)
 	getRec := httptest.NewRecorder()
 	benchDownloadHandler(getRec, getReq)
 	if getRec.Code != http.StatusOK {
@@ -51,7 +53,7 @@ func TestBenchDownloadAndUploadHandlers(t *testing.T) {
 
 	body := make([]byte, size)
 	fillPattern(body, 0)
-	postReq := httptest.NewRequest(http.MethodPost, "/bench-upload", bytes.NewReader(body))
+	postReq := httptest.NewRequest(httpm.POST, "/bench-upload", bytes.NewReader(body))
 	postRec := httptest.NewRecorder()
 	benchUploadHandler(postRec, postReq)
 	if postRec.Code != http.StatusOK {
@@ -83,7 +85,7 @@ func TestBenchRequestParsingAndLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.kind == "download" {
-				req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+				req := httptest.NewRequest(httpm.GET, tc.url, nil)
 				rec := httptest.NewRecorder()
 				benchDownloadHandler(rec, req)
 				if rec.Code != http.StatusBadRequest {
@@ -91,7 +93,7 @@ func TestBenchRequestParsingAndLimits(t *testing.T) {
 				}
 				return
 			}
-			req := httptest.NewRequest(http.MethodPost, tc.url, nil)
+			req := httptest.NewRequest(httpm.POST, tc.url, nil)
 			if _, err := parseBenchRequest(req); err == nil {
 				t.Fatalf("expected parse error for %q", tc.url)
 			}

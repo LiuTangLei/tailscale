@@ -15,6 +15,7 @@ import (
 
 	"tailscale.com/atomicfile"
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/httpm"
 )
 
 // The isolated test uses this map for STUN destinations only, not as a control
@@ -36,7 +37,7 @@ func loadLabSTUNMap(ctx context.Context) (*tailcfg.DERPMap, error) {
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		req, _ := http.NewRequestWithContext(attemptCtx, http.MethodGet, "https://controlplane.tailscale.com/derpmap/default", nil)
+		req, _ := http.NewRequestWithContext(attemptCtx, httpm.GET, "https://controlplane.tailscale.com/derpmap/default", nil)
 		res, err := http.DefaultClient.Do(req)
 		if err == nil {
 			data, readErr := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))

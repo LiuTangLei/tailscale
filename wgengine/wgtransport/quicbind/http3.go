@@ -19,6 +19,8 @@ import (
 
 	quic "github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+
+	"tailscale.com/util/httpm"
 )
 
 // Normal HTTP datagrams use CONNECT-IP context 0 (RFC 9484). Context 2 is
@@ -137,7 +139,7 @@ func sameHTTP3Target(r *http.Request, u *url.URL) bool {
 
 func (g *generation) handleHTTP3(w http.ResponseWriter, r *http.Request) {
 	g.b.counters.HTTP3Requests.Add(1)
-	if r.Method != http.MethodConnect {
+	if r.Method != httpm.CONNECT {
 		g.servePublic(w, r)
 		return
 	}
@@ -463,7 +465,7 @@ func (p *peer) openHTTP3Context(parent context.Context, q *quic.Conn, setup *con
 	}
 	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
 	u := p.cfg.http3URL
-	req := &http.Request{Method: http.MethodConnect, Proto: "connect-ip", Host: u.Host, URL: u, Header: http.Header{http3.CapsuleProtocolHeader: []string{"?1"}, fragmentHeaderName: []string{fragmentHeaderValue}}}
+	req := &http.Request{Method: httpm.CONNECT, Proto: "connect-ip", Host: u.Host, URL: u, Header: http.Header{http3.CapsuleProtocolHeader: []string{"?1"}, fragmentHeaderName: []string{fragmentHeaderValue}}}
 	if p.g.b.factory.cfg.TCPRepair && supportsTCPRepair(q) {
 		req.Header.Set(tcpRepairHeader, tcpRepairVersion)
 	}

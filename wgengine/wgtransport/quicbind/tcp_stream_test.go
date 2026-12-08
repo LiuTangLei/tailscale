@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+
+	"tailscale.com/util/httpm"
 )
 
 func tcpTestAddress(k [32]byte) netip.Addr {
@@ -70,7 +72,7 @@ func TestHTTP3TCPStreamsAuthenticationAndLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := &http.Request{Method: http.MethodConnect, Host: dst.String(), URL: &url.URL{Scheme: "https", Host: dst.String()}, Header: make(http.Header)}
+	req := &http.Request{Method: httpm.CONNECT, Host: dst.String(), URL: &url.URL{Scheme: "https", Host: dst.String()}, Header: make(http.Header)}
 	if err := stream.SendRequestHeader(req); err != nil {
 		t.Fatal(err)
 	}

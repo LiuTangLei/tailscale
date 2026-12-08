@@ -8,6 +8,8 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"time"
+
+	"tailscale.com/util/httpm"
 )
 
 // cpuProfile belongs only to the loopback diagnostic server of wgcompat-lab.
@@ -15,7 +17,7 @@ import (
 // and requires its custom header for POST. Profiles are bounded and contain
 // sampled function stacks, not packet payloads or session keys.
 func cpuProfile(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.Header.Get("X-WG-Lab") != "1" {
+	if r.Method != httpm.POST || r.Header.Get("X-WG-Lab") != "1" {
 		http.Error(w, "local POST required", 405)
 		return
 	}
@@ -41,7 +43,7 @@ func cpuProfile(w http.ResponseWriter, r *http.Request) {
 // allocsProfile samples cumulative allocation stacks without forcing a GC.
 // Compare before/after profiles for a bounded transfer to exclude setup work.
 func allocsProfile(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.Header.Get("X-WG-Lab") != "1" {
+	if r.Method != httpm.POST || r.Header.Get("X-WG-Lab") != "1" {
 		http.Error(w, "local POST required", 405)
 		return
 	}

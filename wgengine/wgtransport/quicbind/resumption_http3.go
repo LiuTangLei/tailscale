@@ -13,6 +13,8 @@ import (
 
 	quic "github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+
+	"tailscale.com/util/httpm"
 )
 
 // earlyData reports whether tunnel packets may follow a resumed CONNECT
@@ -50,7 +52,7 @@ func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lif
 	// The PSK has the same peer scope, but alone does not assert capabilities.
 	// The response path also checks the current connection's actual SETTINGS.
 	u := p.cfg.http3URL
-	req := &http.Request{Method: http.MethodConnect, Proto: "connect-ip", Host: u.Host, URL: u, Header: http.Header{
+	req := &http.Request{Method: httpm.CONNECT, Proto: "connect-ip", Host: u.Host, URL: u, Header: http.Header{
 		"Authorization": []string{resumeAuthorization}, http3.CapsuleProtocolHeader: []string{"?1"},
 		fragmentHeaderName: []string{fragmentHeaderValue}, serverHintHeader: []string{serverHintValue(p.g.b.factory.cfg.Server)},
 		sessionLifetimeHeader: []string{sessionLifetimeLong},

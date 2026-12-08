@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/httpm"
 )
 
 type latencyResult struct {
@@ -27,7 +28,7 @@ type latencyResult struct {
 // latency measures encrypted data-plane RTT, not merely discovery. It does not
 // acquire the benchmark mutex, so it can also be used during a transfer.
 func (n *node) latency(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
+	if r.Method != httpm.POST {
 		http.Error(w, "POST required", 405)
 		return
 	}

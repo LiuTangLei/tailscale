@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/util/httpm"
 )
 
 const (
@@ -92,7 +93,7 @@ func registerAdminHandlers(mux *http.ServeMux, n *node) {
 }
 
 func (n *node) metrics(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != httpm.GET {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
@@ -143,7 +144,7 @@ func linuxRSSBytes() (int64, error) {
 }
 
 func benchDownloadHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != httpm.GET {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
@@ -166,7 +167,7 @@ func benchDownloadHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func benchUploadHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
+	if r.Method != httpm.POST {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
@@ -212,7 +213,7 @@ func benchUploadHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *node) bench(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
+	if r.Method != httpm.POST {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
@@ -349,7 +350,7 @@ func (n *node) runBenchStream(ctx context.Context, ip netip.Addr, direction stri
 	}
 	start := time.Now()
 	if direction == "download" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, httpm.GET, url, nil)
 		if err != nil {
 			return res, err
 		}
@@ -373,7 +374,7 @@ func (n *node) runBenchStream(ctx context.Context, ip netip.Addr, direction stri
 			return res, err
 		}
 		payload := &benchPatternReader{size: size}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, payload)
+		req, err := http.NewRequestWithContext(ctx, httpm.POST, url, payload)
 		if err != nil {
 			return res, err
 		}
