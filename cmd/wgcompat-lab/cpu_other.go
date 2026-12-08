@@ -2,6 +2,7 @@
 
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
+
 package main
 
 // CPU measurements are reported only for the Linux real-host benchmark.

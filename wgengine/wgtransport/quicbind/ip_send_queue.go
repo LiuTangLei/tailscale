@@ -1,5 +1,6 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
+
 package quicbind
 
 // sendQueuedIPBatch preserves the actor's generation ownership and budget while

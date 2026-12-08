@@ -1,5 +1,6 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
+
 package quicip
 
 func (d *Device) SnapshotCounters() map[string]uint64 {
