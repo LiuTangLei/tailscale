@@ -197,7 +197,9 @@ func (g *generation) readHost(fn conn.ReceiveFunc) {
 			// Only QUIC uses this data plane. Existing discovery was consumed by the
 			// host already. Never forward unknown or plain WG packets to WG in strict
 			// mode, even if a stale/legacy peer sends them to the native socket.
-			if g.bridge == nil || len(data) < 21 || data[0]&0x40 == 0 {
+			// Reject oversize packets before growing a pooled buffer or
+			// occupying a queue slot the portable reader cannot use.
+			if g.bridge == nil || len(data) < 21 || len(data) > rawBufferSize || data[0]&0x40 == 0 {
 				g.b.counters.RawPacketsDropped.Add(1)
 				continue
 			}
