@@ -36,7 +36,7 @@ func (c *bindPacketConn) drainReceiveQueue() {
 	for {
 		select {
 		case r := <-c.rx:
-			releasePacket(r.packet)
+			r.release()
 		default:
 			return
 		}
