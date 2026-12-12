@@ -200,3 +200,51 @@ func TestSendQUICBatchDERP(t *testing.T) {
 		t.Fatal("DERP mirror did not retain its own unencapsulated payload")
 	}
 }
+
+func TestSendQUICBatchCancelDuringWrite(t *testing.T) {
+	if !hasUDPTransport {
+		t.Skip("requires UDP")
+	}
+	for _, mode := range []string{"mirror-after-prefix", "mirror-after-success", "single-rebind", "batch-rebind"} {
+		t.Run(mode, func(t *testing.T) {
+			c, ch, _ := relayQueueFixture(t)
+			c.metrics = new(metrics)
+			for range len(ch) {
+				<-ch
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ep := &endpoint{c: c, heartbeatDisabled: true, derpAddr: netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)}
+			ep.bestAddr.ap = netip.MustParseAddrPort("192.0.2.1:12345")
+			input := [][]byte{{0x40, 1}, {0x40, 2}}
+			want := context.Canceled
+			next := new(singletonTestConn)
+			rebind := func() {
+				cancel()
+				installSingletonTestConn(&c.pconn4, next)
+			}
+			switch mode {
+			case "mirror-after-prefix":
+				// The first datagram succeeds, then cancellation interrupts
+				// the rest of the batch on an untrusted (mirrored) path.
+				installSingletonTestConn(&c.pconn4, &quicSingleSocket{cancel: cancel})
+			case "mirror-after-success":
+				input = input[:1]
+				want = nil
+				installSingletonTestConn(&c.pconn4, &singletonTestConn{beforeWrite: cancel})
+			case "single-rebind":
+				input = input[:1]
+				installSingletonTestConn(&c.pconn4, &singletonTestConn{err: net.ErrClosed, beforeWrite: rebind})
+			case "batch-rebind":
+				installSingletonTestConn(&c.pconn4, &quicBatchSocket{write: func([][]byte, netip.AddrPort, packet.GeneveHeader, int) error {
+					rebind()
+					return net.ErrClosed
+				}})
+			}
+			err := c.SendQUICBatch(ctx, input, ep)
+			if !errors.Is(err, want) || len(ch) != 0 || next.singles+next.batches != 0 {
+				t.Fatalf("err=%v DERP queued=%d UDP retries=%d", err, len(ch), next.singles+next.batches)
+			}
+		})
+	}
+}
