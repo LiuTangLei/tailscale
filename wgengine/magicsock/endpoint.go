@@ -1115,11 +1115,8 @@ var (
 	errPingTooBig  = errors.New("ping size too big")
 )
 
-func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool) error {
-	return de.sendWithContext(nil, flow, buffs, offset, forceMirror)
-}
-
-func (de *endpoint) sendWithContext(ctx context.Context, flow int, buffs [][]byte, offset int, forceMirror bool) error {
+func (de *endpoint) send(flow int, batch sendBatch, forceMirror bool) error {
+	ctx, buffs, offset := batch.ctx, batch.buffs, batch.offset
 	de.mu.Lock()
 	if de.expired {
 		de.mu.Unlock()
@@ -1158,7 +1155,7 @@ func (de *endpoint) sendWithContext(ctx context.Context, flow int, buffs [][]byt
 	}
 	var err error
 	if hasUDPTransport && udpAddr.ap.IsValid() {
-		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
+		_, err = de.c.sendUDPBatch(flow, udpAddr, batch)
 
 		// If the error is known to indicate that the endpoint is no longer
 		// usable, clear the endpoint statistics so that the next send will

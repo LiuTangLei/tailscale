@@ -316,10 +316,6 @@ retry:
 				geneve.Encode(buffs[i])
 			}
 			batch.msgs[i].Buffers[0] = buffs[i][mutableOffset:]
-			// Buffers length may be > 1 (scatter-gather) if we passed through
-			// coalesceMessages during a first pass, and landed here as part of
-			// goto retry.
-			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
 			batch.msgs[i].Addr = batch.writeBatchToUDPAddr
 			batch.msgs[i].OOB = batch.msgs[i].OOB[:0]
 		}
@@ -329,6 +325,12 @@ retry:
 	err := c.writeBatch(batch.msgs[:n])
 	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
 		c.txOffload.Store(false)
+		// Drop borrowed scatter-gather payloads before the non-GSO retry.
+		// putMsgsBatch can only clear the elements visible after truncation.
+		for i := range n {
+			clear(batch.msgs[i].Buffers[1:])
+			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
+		}
 		retried = true
 		goto retry
 	}

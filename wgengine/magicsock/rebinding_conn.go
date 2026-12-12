@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 
 	"tailscale.com/control/controlknobs"
@@ -125,7 +126,29 @@ func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn
 // for Geneve encapsulation: Geneve protocol is set to [packet.GeneveProtocolWireGuard],
 // and the control bit is left unset.
 func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr epAddr, offset int) error {
-	if offset != packet.GeneveFixedHeaderLength {
+	return c.writeBatchTo(flow, sendBatch{buffs: buffs, offset: offset}, addr)
+}
+
+// Each slot owns its storage and grows only when first used by a peer relay.
+var quicRelayBuffers = sync.Pool{New: func() any { return new([maxQUICBatchSize][]byte) }}
+
+func (c *RebindingUDPConn) writeBatchTo(flow int, batch sendBatch, addr epAddr) error {
+	buffs, offset := batch.buffs, batch.offset
+	if batch.quic && addr.vni.IsSet() {
+		// Geneve encoding writes into the prefix. Give it private headroom
+		// without changing the original QUIC buffers used by a DERP mirror.
+		relay := quicRelayBuffers.Get().(*[maxQUICBatchSize][]byte)
+		defer quicRelayBuffers.Put(relay)
+		offset = packet.GeneveFixedHeaderLength
+		for i, p := range buffs {
+			if relay[i] == nil {
+				relay[i] = make([]byte, offset+maxQUICPayload)
+			}
+			relay[i] = relay[i][:offset+len(p)]
+			copy(relay[i][offset:], p)
+		}
+		buffs = relay[:len(buffs)]
+	} else if !batch.quic && offset != packet.GeneveFixedHeaderLength {
 		return fmt.Errorf("RebindingUDPConn.WriteWireGuardBatchTo: [unexpected] offset (%d) != Geneve header length (%d)", offset, packet.GeneveFixedHeaderLength)
 	}
 	gh := packet.GeneveHeader{
@@ -140,7 +163,13 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 			// full sendmmsg/GSO vector (128 slots on Linux) for one datagram.
 			// Use the same connection and rebind retry path; Geneve headroom,
 			// deadlines and packet boundaries remain identical.
-			for _, buf := range buffs {
+			for j, buf := range buffs {
+				// Without kernel batching each datagram is a separate write.
+				if j > 0 && batch.ctx != nil {
+					if err := batch.ctx.Err(); err != nil {
+						return err
+					}
+				}
 				if gh.VNI.IsSet() {
 					gh.Encode(buf)
 				} else {

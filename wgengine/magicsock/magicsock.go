@@ -1567,8 +1567,17 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) error {
 // serialized flow (usually the 5-tuple).
 // Zero is a safe placeholder, and usually translates into the first socket
 // of the group.
-func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
-	n := int64(len(buffs))
+func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) error {
+	return c.sendTo(flow, ep, sendBatch{buffs: buffs, offset: offset})
+}
+
+func (c *Conn) sendTo(flow int, ep conn.Endpoint, batch sendBatch) (err error) {
+	if batch.ctx != nil {
+		if err := batch.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	n := int64(len(batch.buffs))
 	defer func() {
 		if err != nil {
 			c.metrics.outboundPacketsDroppedErrors.Add(n)
@@ -1593,10 +1602,10 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 		// As of 2026-11-05, handshakes are always emitted as a separate batch of length 1 and
 		// not coalesced with transport data, and there are no plans to change that. So,
 		// this logic should precisely mirror handshake retries only.
-		if c.batchContainsHandshakeRetry(buffs, offset) {
+		if batch.ctx == nil && c.batchContainsHandshakeRetry(batch.buffs, batch.offset) {
 			forceMirror = true
 		}
-		return ep.send(flow, buffs, offset, forceMirror)
+		return ep.send(flow, batch, forceMirror)
 	case *lazyEndpoint:
 		// A [*lazyEndpoint] may end up on this TX codepath when wireguard-go is
 		// deemed "under handshake load" and ends up transmitting a cookie reply
@@ -1605,9 +1614,9 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 			return errNoUDP
 		}
 		if ep.src.ap.Addr().Is6() {
-			return c.pconn6.WriteWireGuardBatchTo(flow, buffs, ep.src, offset)
+			return c.pconn6.writeBatchTo(flow, batch, ep.src)
 		}
-		return c.pconn4.WriteWireGuardBatchTo(flow, buffs, ep.src, offset)
+		return c.pconn4.writeBatchTo(flow, batch, ep.src)
 	}
 	// Carrier implementations must unwrap their endpoint metadata before
 	// calling the host Bind. Do not silently report a dropped send as success.
@@ -1648,7 +1657,7 @@ var errNoUDP = errors.New("no UDP available on platform")
 // peer traffic is relayed over DERP.
 const hasUDPTransport = buildfeatures.HasUDPTransport && runtime.GOOS != "js"
 
-func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (sent bool, err error) {
+func (c *Conn) sendUDPBatch(flow int, addr epAddr, batch sendBatch) (sent bool, err error) {
 	if !hasUDPTransport {
 		return false, errNoUDP
 	}
@@ -1661,9 +1670,9 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 		panic("bogus sendUDPBatch addr type")
 	}
 	if isIPv6 {
-		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, offset)
+		err = c.pconn6.writeBatchTo(flow, batch, addr)
 	} else {
-		err = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, offset)
+		err = c.pconn4.writeBatchTo(flow, batch, addr)
 	}
 	if err != nil {
 		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
