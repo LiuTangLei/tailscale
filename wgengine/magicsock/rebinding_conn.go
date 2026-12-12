@@ -157,6 +157,19 @@ func (c *RebindingUDPConn) writeBatchTo(flow int, batch sendBatch, addr epAddr) 
 	}
 	for {
 		i, pconn := c.sendConn(flow)
+		if batch.quic && !gh.VNI.IsSet() && len(buffs) > 1 {
+			n, err := writeDirectQUIC(batch.ctx, pconn, addr.ap, buffs)
+			buffs = buffs[n:]
+			if err != nil {
+				if pconn != c.currentConn(i) && len(buffs) > 0 {
+					continue
+				}
+				return err
+			}
+			if len(buffs) == 0 {
+				return nil
+			}
+		}
 		b, ok := pconn.(batching.Conn)
 		if !ok || len(buffs) == 1 {
 			// A singleton has nothing to coalesce. Avoid setting up/resetting a
