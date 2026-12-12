@@ -1205,6 +1205,14 @@ func (de *endpoint) send(batch sendBatch) error {
 					return sendErr
 				}
 			} else {
+				// Don't resurrect a canceled UDP batch via the optional
+				// DERP mirror. A completed UDP write is still a success.
+				if ctx != nil && ctx.Err() != nil {
+					if err != nil {
+						return ctx.Err()
+					}
+					return nil
+				}
 				ok, _ = de.c.sendAddr(derpAddr, de.publicKey, buff, isDisco, isGeneveEncap)
 			}
 			txBytes += len(buff)

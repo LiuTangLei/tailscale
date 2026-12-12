@@ -4,6 +4,7 @@
 package magicsock
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -120,6 +121,11 @@ func (c *RebindingUDPConn) writeBatchTo(batch sendBatch, addr epAddr) error {
 			buffs = buffs[n:]
 			if err != nil {
 				if pconn != c.currentConn() && len(buffs) > 0 {
+					// A partial vector write can leave just one datagram,
+					// which would otherwise bypass the vector's ctx check.
+					if batch.ctx != nil && batch.ctx.Err() != nil {
+						return batch.ctx.Err()
+					}
 					continue
 				}
 				return err
@@ -136,7 +142,7 @@ func (c *RebindingUDPConn) writeBatchTo(batch sendBatch, addr epAddr) error {
 			// deadlines and packet boundaries remain identical.
 			for j, buf := range buffs {
 				// Without kernel batching each datagram is a separate write.
-				if j > 0 && batch.ctx != nil {
+				if batch.ctx != nil && (j > 0 || len(buffs) != len(batch.buffs)) {
 					if err := batch.ctx.Err(); err != nil {
 						return err
 					}
@@ -146,7 +152,7 @@ func (c *RebindingUDPConn) writeBatchTo(batch sendBatch, addr epAddr) error {
 				} else {
 					buf = buf[offset:]
 				}
-				_, err := c.writeToUDPAddrPortWithInitPconn(pconn, buf, addr.ap)
+				_, err := c.writeToUDPAddrPortWithInitPconn(batch.ctx, pconn, buf, addr.ap)
 				if err != nil {
 					return err
 				}
@@ -156,6 +162,9 @@ func (c *RebindingUDPConn) writeBatchTo(batch sendBatch, addr epAddr) error {
 		err := b.WriteBatchTo(buffs, addr.ap, gh, offset)
 		if err != nil {
 			if pconn != c.currentConn() {
+				if batch.ctx != nil && batch.ctx.Err() != nil {
+					return batch.ctx.Err()
+				}
 				continue
 			}
 			return err
@@ -222,10 +231,13 @@ func (c *RebindingUDPConn) closeLocked() error {
 	return c.pconn.Close()
 }
 
-func (c *RebindingUDPConn) writeToUDPAddrPortWithInitPconn(pconn nettype.PacketConn, b []byte, addr netip.AddrPort) (int, error) {
+func (c *RebindingUDPConn) writeToUDPAddrPortWithInitPconn(ctx context.Context, pconn nettype.PacketConn, b []byte, addr netip.AddrPort) (int, error) {
 	for {
 		n, err := pconn.WriteToUDPAddrPort(b, addr)
 		if err != nil && pconn != c.currentConn() {
+			if ctx != nil && ctx.Err() != nil {
+				return n, ctx.Err()
+			}
 			pconn = *c.pconnAtomic.Load()
 			continue
 		}
@@ -234,7 +246,7 @@ func (c *RebindingUDPConn) writeToUDPAddrPortWithInitPconn(pconn nettype.PacketC
 }
 
 func (c *RebindingUDPConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
-	return c.writeToUDPAddrPortWithInitPconn(*c.pconnAtomic.Load(), b, addr)
+	return c.writeToUDPAddrPortWithInitPconn(nil, *c.pconnAtomic.Load(), b, addr)
 }
 
 func (c *RebindingUDPConn) SyscallConn() (syscall.RawConn, error) {
