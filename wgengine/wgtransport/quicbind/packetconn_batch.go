@@ -15,24 +15,26 @@ import (
 
 const maxOuterPacketBatch = 32
 
-// The host borrows descriptors only through Send. Reuse the descriptor array
-// after all sends return; packet payload ownership stays with packetPool.
+// Reuse descriptors for WriteTo and hosts that require writable headroom.
+// Neither may retain packet references after a send returns.
 var outerBatchBuffers = sync.Pool{New: func() any { return new([maxOuterPacketBatch][]byte) }}
 
 // MaxPacketBatchSize opts this bridge into larger already-paced ready batches.
 // Older QUIC libraries continue sending their historical groups of at most 8.
 func (*bindPacketConn) MaxPacketBatchSize() int { return maxOuterPacketBatch }
 
-// Only hosts which implement cancellable sends advertise this capability.
-// Legacy/UDP binds retain their original queue-draining behavior on Close.
-type contextHostSender interface {
-	SendWithContext(context.Context, [][]byte, conn.Endpoint, int) error
+// A QUIC host borrows an already-paced vector of at most 32 encrypted
+// datagrams, read-only until return. Its send capacity is independent of
+// Bind.BatchSize (which also sizes receive slabs). A nil context requests
+// normal non-blocking relay queueing as for Bind.Send.
+type quicHostSender interface {
+	SendQUICBatch(context.Context, [][]byte, conn.Endpoint) error
 }
 
 type contextBindPacketConn struct{ *bindPacketConn }
 
 func (c *bindPacketConn) packetConn() net.PacketConn {
-	if _, ok := c.g.b.host.Bind.(contextHostSender); ok {
+	if _, ok := c.g.b.host.Bind.(quicHostSender); ok {
 		return &contextBindPacketConn{c}
 	}
 	return c
@@ -59,10 +61,6 @@ func (c *bindPacketConn) writePacketBatch(ctx context.Context, input [][]byte, a
 	if len(input) > maxOuterPacketBatch {
 		return errors.New("outer QUIC write batch exceeds bounded capacity")
 	}
-	if len(input) == 1 {
-		_, err := c.writeTo(ctx, input[0], addr)
-		return err
-	}
 	select {
 	case <-c.done:
 		return net.ErrClosed
@@ -78,57 +76,13 @@ func (c *bindPacketConn) writePacketBatch(ctx context.Context, input [][]byte, a
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
 		return deadlineError{}
 	}
-	var packets [maxOuterPacketBatch]*packetBuffer
-
-	// Validate the entire batch before performing any write.
+	// Validate the entire batch before any write, including for direct UDP.
 	for _, p := range input {
-		if len(p)+8 > 2048 {
+		if len(p) > len(packetBuffer{}.small)-8 {
 			return errors.New("oversized outer QUIC packet")
 		}
 	}
-	buffers := outerBatchBuffers.Get().(*[maxOuterPacketBatch][]byte)
-	defer func() {
-		clear(buffers[:]) // don't retain packet storage through descriptors
-		outerBatchBuffers.Put(buffers)
-		for _, p := range packets {
-			if p != nil {
-				releasePacket(p)
-			}
-		}
-	}()
-	for i, p := range input {
-		packet := packetPool.Get().(*packetBuffer)
-		packets[i] = packet
-		packet.data = packet.small[:8+len(p)]
-		copy(packet.data[8:], p)
-		buffers[i] = packet.data
-	}
-	size := min(len(input), c.g.b.host.Bind.BatchSize())
-	if size <= 0 {
-		return errors.New("invalid host batch size")
-	}
-	for start := 0; start < len(input); start += size {
-		end := min(start+size, len(input))
-		err := c.sendHost(ctx, buffers[start:end], a.ep)
-		if err != nil {
-			return err
-		}
-		var bytes uint64
-		for _, p := range input[start:end] {
-			bytes += uint64(len(p))
-		}
-		c.g.b.counters.RawBytesSent.Add(bytes)
-		c.g.b.counters.RawWriteBatches.Add(1)
-		c.g.b.counters.RawBatchPackets.Add(uint64(end - start))
-	}
-	return nil
-}
-
-func (c *bindPacketConn) sendHost(ctx context.Context, packets [][]byte, ep conn.Endpoint) error {
 	if ctx != nil {
-		c.deadlines.Lock()
-		deadline := c.timeWriteDeadline
-		c.deadlines.Unlock()
 		if !deadline.IsZero() {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithDeadline(ctx, deadline)
@@ -137,9 +91,58 @@ func (c *bindPacketConn) sendHost(ctx context.Context, packets [][]byte, ep conn
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if sender, ok := c.g.b.host.Bind.(contextHostSender); ok {
-			return sender.SendWithContext(ctx, packets, ep, 8)
-		}
 	}
-	return c.g.b.host.Bind.Send(packets, ep, 8)
+	host := c.g.b.host.Bind
+	if sender, ok := host.(quicHostSender); ok {
+		if err := sender.SendQUICBatch(ctx, input, a.ep); err != nil {
+			return err
+		}
+		c.recordWrite(input, len(input) == 1)
+		return nil
+	}
+
+	// Other binds may prepend a relay header, so only pass writable copies.
+	size := min(len(input), host.BatchSize())
+	if size <= 0 {
+		return errors.New("invalid host batch size")
+	}
+	buffers := outerBatchBuffers.Get().(*[maxOuterPacketBatch][]byte)
+	var packets [maxOuterPacketBatch]*packetBuffer
+	defer func() {
+		clear(buffers[:size])
+		outerBatchBuffers.Put(buffers)
+		for _, packet := range packets[:size] {
+			releasePacket(packet)
+		}
+	}()
+	for i := range size {
+		packets[i] = packetPool.Get().(*packetBuffer)
+	}
+	for start := 0; start < len(input); start += size {
+		group := input[start:min(start+size, len(input))]
+		for i, p := range group {
+			buffers[i] = packets[i].small[:8+len(p)]
+			copy(buffers[i][8:], p)
+		}
+		if err := host.Send(buffers[:len(group)], a.ep, 8); err != nil {
+			return err
+		}
+		c.recordWrite(group, len(input) == 1)
+	}
+	return nil
+}
+
+func (c *bindPacketConn) recordWrite(packets [][]byte, single bool) {
+	var bytes uint64
+	for _, p := range packets {
+		bytes += uint64(len(p))
+	}
+	counters := &c.g.b.counters
+	counters.RawBytesSent.Add(bytes)
+	if single {
+		counters.RawSingleWrites.Add(1)
+	} else {
+		counters.RawWriteBatches.Add(1)
+		counters.RawBatchPackets.Add(uint64(len(packets)))
+	}
 }

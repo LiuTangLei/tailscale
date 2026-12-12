@@ -499,6 +499,7 @@ func Test_linuxBatchingConn_WriteBatchTo_resetsBuffersOnGSORetry(t *testing.T) {
 	defer uc.Close()
 
 	xpc := &fakeBatchWriter{failFirst: true}
+	var allocated *msgsBatch
 	c := &linuxBatchingConn{
 		pc:  uc,
 		xpc: xpc,
@@ -510,7 +511,8 @@ func Test_linuxBatchingConn_WriteBatchTo_resetsBuffersOnGSORetry(t *testing.T) {
 				msgs[i].Addr = ua
 				msgs[i].OOB = make([]byte, controlMessageSize)
 			}
-			return &msgsBatch{writeBatchToUDPAddr: ua, msgs: msgs}
+			allocated = &msgsBatch{writeBatchToUDPAddr: ua, msgs: msgs}
+			return allocated
 		}},
 	}
 	c.txOffload.Store(true) // force the coalesce path on the first pass
@@ -542,6 +544,13 @@ func Test_linuxBatchingConn_WriteBatchTo_resetsBuffersOnGSORetry(t *testing.T) {
 	for i, n := range xpc.gotBuffersLen[1] {
 		if n != 1 {
 			t.Errorf("retry msg[%d] Buffers len = %d, want 1", i, n)
+		}
+	}
+	for i, msg := range allocated.msgs {
+		for j, b := range msg.Buffers[:cap(msg.Buffers)] {
+			if b != nil {
+				t.Fatalf("pooled msg[%d].Buffers[%d] retained a caller buffer", i, j)
+			}
 		}
 	}
 }

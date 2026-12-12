@@ -3,10 +3,12 @@ package magicsock
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/netip"
 	"time"
 
 	"github.com/LiuTangLei/wireguard-go/conn"
+	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/util/clientmetric"
@@ -15,30 +17,36 @@ import (
 var metricSendDERPQueueWait = clientmetric.NewCounter("magicsock_send_derp_queue_wait")
 var metricSendDERPQueueWaitNS = clientmetric.NewCounter("magicsock_send_derp_queue_wait_ns")
 
-// SendWithContext is an opt-in carrier operation. Native WireGuard still uses
-// Send: its callers may hold internal locks and must never wait on DERP. A QUIC
-// sender owns an independent, cancellable send queue and can propagate pressure
-// instead of evicting packets that QUIC already considers sent.
-func (c *Conn) SendWithContext(ctx context.Context, buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
+// A QUIC batch borrows immutable datagrams with no headroom. WireGuard
+// callers supply a writable Geneve prefix in every buffer.
+type sendBatch struct {
+	ctx    context.Context // nil for non-blocking DERP admission
+	buffs  [][]byte
+	offset int
+	quic   bool
+}
+
+const (
+	maxQUICBatchSize = 32
+	maxQUICPayload   = 2048 - packet.GeneveFixedHeaderLength
+)
+
+// SendQUICBatch sends up to 32 already-paced datagrams to one peer. Both the
+// descriptors and the payloads are borrowed read-only until return. A nil ctx
+// uses Send's non-blocking relay semantics. A failed batch may be partially sent.
+func (c *Conn) SendQUICBatch(ctx context.Context, buffs [][]byte, ep conn.Endpoint) error {
+	if len(buffs) == 0 {
+		return nil
 	}
-	endpoint, ok := ep.(*endpoint)
-	if !ok {
-		return c.Send(buffs, ep, offset)
+	if len(buffs) > maxQUICBatchSize {
+		return errors.New("magicsock: QUIC batch too large")
 	}
-	n := int64(len(buffs))
-	defer func() {
-		if err != nil {
-			c.metrics.outboundPacketsDroppedErrors.Add(n)
+	for _, b := range buffs {
+		if len(b) > maxQUICPayload {
+			return errors.New("magicsock: QUIC datagram too large")
 		}
-	}()
-	metricSendData.Add(n)
-	if c.networkDown() {
-		metricSendDataNetworkDown.Add(n)
-		return errNetworkDown
 	}
-	return endpoint.sendWithContext(ctx, buffs, offset)
+	return c.sendTo(ep, sendBatch{ctx: ctx, buffs: buffs, quic: true})
 }
 
 func (c *Conn) sendDERPWithContext(ctx context.Context, addr netip.AddrPort, peer key.NodePublic, packet []byte) (bool, error) {

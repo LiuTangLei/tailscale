@@ -1531,8 +1531,17 @@ func (c *Conn) networkDown() bool {
 // Send implements conn.Bind.
 //
 // See https://pkg.go.dev/github.com/LiuTangLei/wireguard-go/conn#Bind.Send
-func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
-	n := int64(len(buffs))
+func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) error {
+	return c.sendTo(ep, sendBatch{buffs: buffs, offset: offset})
+}
+
+func (c *Conn) sendTo(ep conn.Endpoint, batch sendBatch) (err error) {
+	if batch.ctx != nil {
+		if err := batch.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	n := int64(len(batch.buffs))
 	defer func() {
 		if err != nil {
 			c.metrics.outboundPacketsDroppedErrors.Add(n)
@@ -1545,7 +1554,7 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
 	}
 	switch ep := ep.(type) {
 	case *endpoint:
-		return ep.send(buffs, offset)
+		return ep.send(batch)
 	case *lazyEndpoint:
 		// A [*lazyEndpoint] may end up on this TX codepath when wireguard-go is
 		// deemed "under handshake load" and ends up transmitting a cookie reply
@@ -1554,9 +1563,9 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
 			return errNoUDP
 		}
 		if ep.src.ap.Addr().Is6() {
-			return c.pconn6.WriteWireGuardBatchTo(buffs, ep.src, offset)
+			return c.pconn6.writeBatchTo(batch, ep.src)
 		}
-		return c.pconn4.WriteWireGuardBatchTo(buffs, ep.src, offset)
+		return c.pconn4.writeBatchTo(batch, ep.src)
 	}
 	// Carrier implementations must unwrap their endpoint metadata before
 	// calling the host Bind. Do not silently report a dropped send as success.
@@ -1577,7 +1586,7 @@ const hasUDPTransport = buildfeatures.HasUDPTransport && runtime.GOOS != "js"
 
 var errUnsupportedConnType = errors.New("unsupported connection type")
 
-func (c *Conn) sendUDPBatch(addr epAddr, buffs [][]byte, offset int) (sent bool, err error) {
+func (c *Conn) sendUDPBatch(addr epAddr, batch sendBatch) (sent bool, err error) {
 	if !hasUDPTransport {
 		return false, errNoUDP
 	}
@@ -1590,9 +1599,9 @@ func (c *Conn) sendUDPBatch(addr epAddr, buffs [][]byte, offset int) (sent bool,
 		panic("bogus sendUDPBatch addr type")
 	}
 	if isIPv6 {
-		err = c.pconn6.WriteWireGuardBatchTo(buffs, addr, offset)
+		err = c.pconn6.writeBatchTo(batch, addr)
 	} else {
-		err = c.pconn4.WriteWireGuardBatchTo(buffs, addr, offset)
+		err = c.pconn4.writeBatchTo(batch, addr)
 	}
 	if err != nil {
 		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
