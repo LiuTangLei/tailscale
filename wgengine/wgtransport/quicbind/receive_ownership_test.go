@@ -75,6 +75,43 @@ func TestReadHostReusesAddressWithoutChangingEndpoint(t *testing.T) {
 	}
 }
 
+func TestReadHostRejectsOversizeBeforeQueueing(t *testing.T) {
+	host := &recordingBatchBind{batch: 2}
+	g := &generation{b: &Backend{host: wgtransport.Host{Bind: host}}, ctx: context.Background()}
+	g.bridge = newBindPacketConn(g)
+	// A packet the portable reader can never consume must not take the
+	// only slot away from the following maximum-size packet in the batch.
+	g.bridge.rx = make(chan *rawPacket, 1)
+	defer g.bridge.drainReceiveQueue()
+	ep := &endpoint{}
+	sent := false
+	g.workers.Add(1)
+	g.readHost(func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+		if sent {
+			return 0, net.ErrClosed
+		}
+		sent = true
+		const oversized = rawBufferSize + 1
+		slab[0], slab[oversized], slab[oversized+rawBufferSize-1] = 0x40, 0x40, 0xab
+		packets[0] = conn.ReceivedPacket{Size: oversized, Endpoint: ep}
+		packets[1] = conn.ReceivedPacket{Offset: oversized, Size: rawBufferSize, Endpoint: ep}
+		return 2, nil
+	})
+	counters := &g.b.counters
+	drops, full := counters.RawPacketsDropped.Load(), counters.ReceiveQueueDrops.Load()
+	if received := counters.RawBytesReceived.Load(); drops != 1 || full != 0 || received != rawBufferSize {
+		t.Fatalf("raw drops=%d, queue drops=%d, received=%d", drops, full, received)
+	}
+	if len(g.bridge.rx) != 1 {
+		t.Fatal("missing maximum-size packet")
+	}
+	r := <-g.bridge.rx
+	defer r.release()
+	if len(r.data) != rawBufferSize || r.data[rawBufferSize-1] != 0xab || r.addr.ep != ep {
+		t.Fatal("maximum-size packet changed")
+	}
+}
+
 func TestClosedPacketConnDoesNotDeliverQueuedData(t *testing.T) {
 	c := newBindPacketConn(&generation{})
 	for range 16 {
