@@ -75,7 +75,12 @@ func (g *generation) maintainAt(now time.Time) {
 	g.peersMu.Lock()
 	var peers, retired []*peer
 	for k, p := range g.peers {
-		p.queueMu.Lock()
+		// An enqueue can wait for queue space. Defer idle eviction in that
+		// case, but still check key expiry without holding the peer map lock.
+		if !p.queueMu.TryLock() {
+			peers = append(peers, p)
+			continue
+		}
 		p.mu.Lock()
 		activeStreams := p.session != nil && p.session.tcpActive.Load() > 0
 		idle := now.Sub(time.Unix(0, p.lastActivity.Load())) >= g.b.timing.idle && len(p.tx) == 0 && !p.connectingPacket.Load() && p.dialing == nil && !activeStreams

@@ -30,17 +30,16 @@ type resumeAnswer struct {
 // reports that the session was installed without waiting for the answer.
 // handover means a working session is being replaced: packets keep using it
 // until the new one is fully established, which is never slower.
-func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lifecycleStamp, handover bool) (_ *session, early bool, _ error) {
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
-	stop := context.AfterFunc(p.ctx, func() { q.CloseWithError(1, "peer actor stopped") })
+func (p *peer) openEarlyTunnel(ctx context.Context, q *quic.Conn, attempt lifecycleStamp, handover bool) (_ *session, early bool, _ error) {
+	stop := cancelProvisional(ctx, q)
 	defer stop()
 	client := (&http3.Transport{EnableDatagrams: true, MaxResponseHeaderBytes: 16 << 10, DisableCompression: true}).NewClientConn(q)
 	stream, err := client.OpenRequestStream(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	stream.SetDeadline(time.Now().Add(10 * time.Second))
+	deadline, _ := ctx.Deadline()
+	stream.SetDeadline(deadline)
 	// The stateful PSK was issued only after a previous authenticated CONNECT.
 	// Its protocol scope fixes H3 DATAGRAM / Extended CONNECT / header limits;
 	// incompatible server configurations invalidate the ticket journal.
@@ -62,6 +61,11 @@ func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lif
 		// Install now: packets already waiting for this peer leave in the
 		// same flight as the request instead of two round trips later. The
 		// peer's role was authenticated by the session that issued the ticket.
+		if !stop() || ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		// The confirmation now belongs to the session, not the first sender.
+		stream.SetDeadline(time.Now().Add(10 * time.Second))
 		channel := newEarlyHTTP3Channel(p.g, q, stream, stream, cache.fragments.Load())
 		channel.client = client
 		session := p.installBoundChannel(q, true, channel, &attempt)
@@ -88,6 +92,9 @@ func (p *peer) openEarlyTunnel(parent context.Context, q *quic.Conn, attempt lif
 	answer, err := p.validateResumeResponse(ctx, q, client, response)
 	if err != nil {
 		return nil, false, err
+	}
+	if !stop() || ctx.Err() != nil {
+		return nil, false, ctx.Err()
 	}
 	stream.SetDeadline(time.Time{})
 	channel := newHTTP3Channel(p.g, q, stream, stream, answer.fragments)
@@ -171,6 +178,12 @@ func (p *peer) confirmEarlyTunnel(q *quic.Conn, client *http3.ClientConn, stream
 		}
 		p.g.b.counters.ZeroRTTRejected.Add(1)
 		flight := p.takeRejectedEarlyFlight(channel)
+		// Replaying on a new connection must not revive packets queued
+		// before a network reset, identity change or peer removal.
+		if !p.stampValid(s.stamp) {
+			p.g.b.counters.EarlyPacketsStale.Add(uint64(len(flight)))
+			return
+		}
 		if p.ctx.Err() != nil || p.g.ctx.Err() != nil {
 			return
 		}
@@ -183,7 +196,11 @@ func (p *peer) confirmEarlyTunnel(q *quic.Conn, client *http3.ClientConn, stream
 		}
 		p.sendMu.Lock()
 		defer p.sendMu.Unlock()
-		for _, packet := range flight {
+		for i, packet := range flight {
+			if !p.stampValid(s.stamp) {
+				p.g.b.counters.EarlyPacketsStale.Add(uint64(len(flight) - i))
+				return
+			}
 			if p.sendPacket(next, packet, p.scratch[:]) != nil {
 				return
 			}

@@ -47,6 +47,7 @@ func (f *Factory) snapshotBackend(b *Backend) map[string]any {
 	out["zero_rtt_accepted"] = c.ZeroRTTAccepted.Load()
 	out["zero_rtt_rejected"] = c.ZeroRTTRejected.Load()
 	out["early_packets_resent"] = c.EarlyPacketsResent.Load()
+	out["early_packets_stale"] = c.EarlyPacketsStale.Load()
 	out["resume_auth_rejected"] = c.ResumeAuthRejected.Load()
 	out["handshake_attempts"] = c.HandshakeAttempts.Load()
 	if store := b.tickets.Load(); store != nil {

@@ -412,16 +412,18 @@ func (g *generation) handleHTTP3(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *peer) openHTTP3(q *quic.Conn, attempts ...lifecycleStamp) (*session, error) {
-	return p.openHTTP3Context(p.ctx, q, new(connectionSetupStats), attempts...)
+// cancelProvisional closes a blocked CONNECT when its dial ends. Stop it
+// before transferring the connection to the session or the caller's later
+// cancellation would close a live shared tunnel.
+func cancelProvisional(ctx context.Context, q *quic.Conn) func() bool {
+	return context.AfterFunc(ctx, func() {
+		_ = q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeRequestCanceled), "CONNECT canceled")
+	})
 }
-func (p *peer) openHTTP3Context(parent context.Context, q *quic.Conn, setup *connectionSetupStats, attempts ...lifecycleStamp) (_ *session, reterr error) {
+
+func (p *peer) openHTTP3Context(ctx context.Context, q *quic.Conn, setup *connectionSetupStats, attempt lifecycleStamp) (_ *session, reterr error) {
 	stageStarted := time.Now()
 	setup.Stage = "settings"
-	attempt := p.lifecycleStamp()
-	if len(attempts) == 1 {
-		attempt = attempts[0]
-	}
 	defer func() {
 		if setup.Stage == "settings" {
 			setup.SettingsMicros = time.Since(stageStarted).Microseconds()
@@ -434,14 +436,8 @@ func (p *peer) openHTTP3Context(parent context.Context, q *quic.Conn, setup *con
 		}
 	}()
 	client := (&http3.Transport{EnableDatagrams: true, MaxResponseHeaderBytes: 16 << 10, DisableCompression: true}).NewClientConn(q)
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
-	// A retired actor must also interrupt a provisional CONNECT already waiting
-	// for response headers, before any session exists for closeSession to close.
-	stopOnRetire := context.AfterFunc(p.ctx, func() {
-		_ = q.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeRequestCanceled), "peer actor stopped")
-	})
-	defer stopOnRetire()
+	stop := cancelProvisional(ctx, q)
+	defer stop()
 	select {
 	case <-client.ReceivedSettings():
 	case <-ctx.Done():
@@ -463,7 +459,8 @@ func (p *peer) openHTTP3Context(parent context.Context, q *quic.Conn, setup *con
 	if err != nil {
 		return nil, err
 	}
-	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
+	deadline, _ := ctx.Deadline() // getSessionContext bounds the entire dial
+	_ = stream.SetDeadline(deadline)
 	u := p.cfg.http3URL
 	req := &http.Request{Method: http.MethodConnect, Proto: "connect-ip", Host: u.Host, URL: u, Header: http.Header{http3.CapsuleProtocolHeader: []string{"?1"}, fragmentHeaderName: []string{fragmentHeaderValue}}}
 	if p.g.b.factory.cfg.TCPRepair && supportsTCPRepair(q) {
@@ -540,6 +537,13 @@ func (p *peer) openHTTP3Context(parent context.Context, q *quic.Conn, setup *con
 			}
 			return stream.SetDeadline(time.Time{})
 		}
+	}
+	if !stop() || ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// Only the responder confirmation may outlive the caller's deadline.
+	if channel.preamble != nil {
+		_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
 	} else {
 		_ = stream.SetDeadline(time.Time{})
 	}
