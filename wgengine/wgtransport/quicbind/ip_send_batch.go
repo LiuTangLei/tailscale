@@ -56,10 +56,12 @@ func (p *peer) sendIPBatch(s *session, bufs [][]byte, offset int) (handled bool,
 	for len(bufs) > 0 {
 		count := min(len(bufs), len(payloads))
 		for i, b := range bufs[:count] {
-			if !p.stampValid(s.stamp) {
-				return true, ErrUnknownPeer
-			}
 			payloads[i] = b[offset:]
+		}
+		// Check the session after preparing the entire group, immediately
+		// before the one operation that admits it to the queue.
+		if !p.stampValid(s.stamp) {
+			return true, ErrUnknownPeer
 		}
 		p.touch()
 		n, sendErr := sender.SendDatagramsWithPrefix(p.batchPrefix[:], payloads[:count])
