@@ -17,10 +17,10 @@ import subprocess
 import time
 
 WG = 'github.com/LiuTangLei/wireguard-go'
-WG_VERSION = 'v0.0.39'
+WG_VERSION = 'v0.0.40'
 QUIC = 'github.com/quic-go/quic-go'
 QUIC_FORK = 'github.com/LiuTangLei/quic-go'
-QUIC_VERSION = 'v0.66.0-quic.2'
+QUIC_VERSION = 'v0.66.0-quic.3'
 UTLS = 'github.com/refraction-networking/utls'
 UTLS_FORK = 'github.com/LiuTangLei/utls'
 UTLS_VERSION = 'v1.8.3-quic.2'
@@ -54,7 +54,7 @@ def digest(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--tag', default='v1.106.4-r3')
+    p.add_argument('--tag', default='v1.106.4-r4')
     p.add_argument('--source-ref', help='local ref when the upstream version tag is already present')
     p.add_argument('--jobs', type=int, default=2)
     a = p.parse_args()
@@ -107,8 +107,8 @@ def main() -> None:
         'go_version': command(['go', 'version'], env).strip(),
         'dependency_mode': 'published Go modules; no local paths or overlays',
         'dependencies': {
-            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': '7e183259d9e319f05b5e77bf77c11f621685832c'},
-            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '4c2c42e24296b15ab0b46b5fa4a57b3a39fda34e'},
+            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': 'f2495aa20a718a7c534cbca7bf2f13f2ae5b920c'},
+            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '7f7a8af480823b3c17efb214dcbfb05c1b31c53c'},
             UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': '48ed6d4495e0c53525c0608fd0a5806352f4050c'},
         },
         'assets': [],

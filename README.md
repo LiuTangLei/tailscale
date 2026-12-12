@@ -1,15 +1,15 @@
 # Tailscale with AmneziaWG and QUIC
 
-**Current desktop/server release: [v1.106.4-r3](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4-r3).**
+**Current desktop/server release: [v1.106.4-r4](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4-r4).**
 
 | Platform | Download |
 | --- | --- |
-| Linux (amd64, arm64, ARMv7), macOS, Windows | [CLI and daemon](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4-r3) |
+| Linux (amd64, arm64, ARMv7), macOS, Windows | [CLI and daemon](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4-r4) |
 | Android | [Signed APK](https://github.com/LiuTangLei/tailscale-android/releases/latest) |
 | iOS | [AwgScale IPA](https://github.com/LiuTangLei/AwgScale/releases/latest) |
 | OpenWrt | [IPK / APK packages](https://github.com/LiuTangLei/openwrt-tailscale-awg/releases/latest) |
 | MikroTik RouterOS (ARMv7) | [Router package and installation guide](https://github.com/LiuTangLei/openwrt-tailscale-awg/blob/main/mikrotik/README.md) |
-| Docker | [Multi-platform OCI archive](https://github.com/LiuTangLei/tailscale/releases/download/v1.106.4-r3/tailscale-awg_1.106.4-r3_oci.tar) |
+| Docker | [Multi-platform OCI archive](https://github.com/LiuTangLei/tailscale/releases/download/v1.106.4-r4/tailscale-awg_1.106.4-r4_oci.tar) |
 
 [Install and upgrade](https://github.com/LiuTangLei/tailscale-awg-installer#install).
 The release includes native WireGuard, AWG v2/v3 and QUIC over HTTP/3.
@@ -37,7 +37,7 @@ see [https://tailscale.com/opensource/](https://tailscale.com/opensource/).
 
 ## Using
 
-Use the [1.106.4-r3 release](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4-r3)
+Use the [1.106.4-r4 release](https://github.com/LiuTangLei/tailscale/releases/tag/v1.106.4-r4)
 and the [platform installers](https://github.com/LiuTangLei/tailscale-awg-installer#install).
 Mobile and OpenWrt downloads are listed above.
 
@@ -48,7 +48,7 @@ releases with our [Go fork](https://github.com/tailscale/go/), its use is not
 required.)
 
 ```
-git clone --branch v1.106.4-r3 https://github.com/LiuTangLei/tailscale.git
+git clone --branch v1.106.4-r4 https://github.com/LiuTangLei/tailscale.git
 cd tailscale
 ./build_dist.sh -o tailscale ./cmd/tailscale
 ./build_dist.sh -o tailscaled ./cmd/tailscaled

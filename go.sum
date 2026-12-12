@@ -62,12 +62,12 @@ github.com/Djarvur/go-err113 v0.1.1 h1:eHfopDqXRwAi+YmCUas75ZE0+hoBHJ2GQNLYRSxao
 github.com/Djarvur/go-err113 v0.1.1/go.mod h1:IaWJdYFLg76t2ihfflPZnM1LIQszWOsFDh2hhhAVF6k=
 github.com/Kodeworks/golang-image-ico v0.0.0-20141118225523-73f0f4cfade9 h1:1ltqoej5GtaWF8jaiA49HwsZD459jqm9YFz9ZtMFpQA=
 github.com/Kodeworks/golang-image-ico v0.0.0-20141118225523-73f0f4cfade9/go.mod h1:7uhhqiBaR4CpN0k9rMjOtjpcfGd6DG2m04zQxKnWQ0I=
-github.com/LiuTangLei/quic-go v0.66.0-quic.2 h1:QoGfQcQsWymSOZWgzWsaEwLyqF1kViOMhip0qPaRfDc=
-github.com/LiuTangLei/quic-go v0.66.0-quic.2/go.mod h1:2kgj/oAGKDrOkqJMXBRAeNMOAfq+vqXdSCuzw5tQtRU=
+github.com/LiuTangLei/quic-go v0.66.0-quic.3 h1:QqPTi1mQpPa+m4KvfJdw2parypNdjQLVI4qS5V1/PH4=
+github.com/LiuTangLei/quic-go v0.66.0-quic.3/go.mod h1:2kgj/oAGKDrOkqJMXBRAeNMOAfq+vqXdSCuzw5tQtRU=
 github.com/LiuTangLei/utls v1.8.3-quic.2 h1:rTRzRTs2V0OHO3Bky6SwLcie2O4Nrlw4qrThM96Wx4Y=
 github.com/LiuTangLei/utls v1.8.3-quic.2/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
-github.com/LiuTangLei/wireguard-go v0.0.39 h1:hAeMePLMB4TRNE3ayAywSUntKR8RXu/IxGipc+QrYZA=
-github.com/LiuTangLei/wireguard-go v0.0.39/go.mod h1:T1r2j7ro/1+9480fJ54RIihEU0r/F31A3dAxt19dltA=
+github.com/LiuTangLei/wireguard-go v0.0.40 h1:b5IXRiyPE7J/ojgZZBGXK85cr3cOd7AxF7uU0CKYo4o=
+github.com/LiuTangLei/wireguard-go v0.0.40/go.mod h1:T1r2j7ro/1+9480fJ54RIihEU0r/F31A3dAxt19dltA=
 github.com/MakeNowJust/heredoc v1.0.0 h1:cXCdzVdstXyiTqTvfqk9SDHpKNjxuom+DOlyEeQ4pzQ=
 github.com/MakeNowJust/heredoc v1.0.0/go.mod h1:mG5amYoWBHf8vpLOuehzbGGw0EHxpZZ6lCpQ4fNJ8LE=
 github.com/Masterminds/goutils v1.1.1 h1:5nUrii3FMTL5diU80unEVvNevw1nH4+ZV4DSLVJLSYI=
