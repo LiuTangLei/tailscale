@@ -1125,6 +1125,7 @@ func (de *endpoint) send(flow int, batch sendBatch, forceMirror bool) error {
 
 	now := mono.Now()
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
+	trustUntil := de.trustBestAddrUntil
 
 	if !hasUDPTransport {
 		// There are no UDP paths to discover; everything goes over DERP.
@@ -1132,7 +1133,7 @@ func (de *endpoint) send(flow int, batch sendBatch, forceMirror bool) error {
 		if startWGPing {
 			de.sendWireGuardOnlyPingsLocked(now)
 		}
-	} else if !udpAddr.isDirect() || now.After(de.trustBestAddrUntil) {
+	} else if !udpAddr.isDirect() || now.After(trustUntil) {
 		de.sendDiscoPingsLocked(now, true)
 		if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
@@ -1156,13 +1157,6 @@ func (de *endpoint) send(flow int, batch sendBatch, forceMirror bool) error {
 	var err error
 	if hasUDPTransport && udpAddr.ap.IsValid() {
 		_, err = de.c.sendUDPBatch(flow, udpAddr, batch)
-
-		// If the error is known to indicate that the endpoint is no longer
-		// usable, clear the endpoint statistics so that the next send will
-		// re-evaluate the best endpoint.
-		if err != nil && isBadEndpointErr(err) {
-			de.noteBadEndpoint(udpAddr)
-		}
 
 		var txBytes int
 		for _, b := range buffs {
@@ -1191,6 +1185,14 @@ func (de *endpoint) send(flow int, batch sendBatch, forceMirror bool) error {
 		// TODO(raggi): needs updating for accuracy, as in error conditions we may have partial sends.
 		if update := de.c.connCounter.Load(); err == nil && update != nil {
 			update(0, netip.AddrPortFrom(de.nodeAddr, 0), udpAddr.ap, len(buffs), txBytes, false)
+		}
+		if err != nil && isBadEndpointErr(err) {
+			// Don't wait for another write to fail over. As with an expired
+			// route, mirror the entire encrypted batch: a partial UDP write
+			// may have delivered a prefix. DERP is now the only usable path,
+			// so honor QUIC queue backpressure and cancellation below.
+			derpAddr = de.noteBadEndpoint(udpAddr, trustUntil)
+			udpAddr = epAddr{}
 		}
 	}
 	if derpAddr.IsValid() {
@@ -1897,20 +1899,24 @@ func (de *endpoint) clearBestAddrLocked() {
 	de.trustBestAddrUntil = 0
 }
 
-// noteBadEndpoint marks udpAddr as a bad endpoint that would need to be
-// re-evaluated before future use, this should be called for example if a send
-// to udpAddr fails due to a host unreachable error or similar.
-func (de *endpoint) noteBadEndpoint(udpAddr epAddr) {
+// noteBadEndpoint invalidates an unreachable path and returns the peer's
+// current DERP route, if eligible, for the batch that failed.
+func (de *endpoint) noteBadEndpoint(udpAddr epAddr, trustUntil mono.Time) netip.AddrPort {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	de.clearBestAddrLocked()
-
-	if !udpAddr.vni.IsSet() {
-		if st, ok := de.endpointState[udpAddr.ap]; ok {
+	// The write ran without de.mu. A newer Pong may already have changed
+	// the selected path or renewed trust in the same address.
+	if de.bestAddr.epAddr == udpAddr && de.trustBestAddrUntil == trustUntil {
+		de.clearBestAddrLocked()
+		if st := de.endpointState[udpAddr.ap]; !udpAddr.vni.IsSet() && st != nil {
 			st.clear()
 		}
 	}
+	if de.expired || de.isWireguardOnly {
+		return netip.AddrPort{}
+	}
+	return de.derpAddr
 }
 
 // noteConnectivityChange is called when connectivity changes enough
