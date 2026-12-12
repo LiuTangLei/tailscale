@@ -17,13 +17,13 @@ import subprocess
 import time
 
 WG = 'github.com/LiuTangLei/wireguard-go'
-WG_VERSION = 'v0.0.38'
+WG_VERSION = 'v0.0.39'
 QUIC = 'github.com/quic-go/quic-go'
 QUIC_FORK = 'github.com/LiuTangLei/quic-go'
-QUIC_VERSION = 'v0.66.0-quic.1'
+QUIC_VERSION = 'v0.66.0-quic.2'
 UTLS = 'github.com/refraction-networking/utls'
 UTLS_FORK = 'github.com/LiuTangLei/utls'
-UTLS_VERSION = 'v1.8.3-quic.1'
+UTLS_VERSION = 'v1.8.3-quic.2'
 PLATFORMS = ('linux/amd64', 'linux/arm64', 'linux/arm', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64')
 
 
@@ -54,7 +54,7 @@ def digest(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--tag', default='v1.106.4-r2')
+    p.add_argument('--tag', default='v1.106.4-r3')
     p.add_argument('--source-ref', help='local ref when the upstream version tag is already present')
     p.add_argument('--jobs', type=int, default=2)
     a = p.parse_args()
@@ -82,6 +82,14 @@ def main() -> None:
     long_version = version_vars.get('VERSION_LONG', '')
     if commit[:9] not in long_version or 'dirty' in long_version:
         raise RuntimeError('Tailscale linker version does not identify the clean source commit')
+    # The upstream version omits this fork's maintenance revision.
+    short_version = a.tag.removeprefix('v')
+    if short_version.split('-')[0] != (root / 'VERSION.txt').read_text().strip():
+        raise RuntimeError('release tag does not match VERSION.txt')
+    long_version = f'{short_version}-t{commit[:9]}'
+    stamps = (f'-X tailscale.com/version.longStamp={long_version} '
+              f'-X tailscale.com/version.shortStamp={short_version} '
+              f'-X tailscale.com/version.gitCommitStamp={commit}')
     modules = decode_many(command(['go', 'list', '-mod=readonly', '-m', '-json', WG, QUIC, UTLS], env))
     selected = {m['Path']: m for m in modules}
     if selected.get(WG, {}).get('Version') != WG_VERSION or selected[WG].get('Replace'):
@@ -99,9 +107,9 @@ def main() -> None:
         'go_version': command(['go', 'version'], env).strip(),
         'dependency_mode': 'published Go modules; no local paths or overlays',
         'dependencies': {
-            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': '9f4e52928d9890d3609afe4951ef3966051f7394'},
-            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '57e26b5ee2b007a8ce6373173db08f676458c435'},
-            UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': 'dcdd517fed827c06b310216bd1219b3e08a35741'},
+            WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': '7e183259d9e319f05b5e77bf77c11f621685832c'},
+            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '4c2c42e24296b15ab0b46b5fa4a57b3a39fda34e'},
+            UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': '48ed6d4495e0c53525c0608fd0a5806352f4050c'},
         },
         'assets': [],
         'runtime_scope': 'standalone CLI/daemon binaries; not signed application installers, APKs or IPAs',
@@ -118,7 +126,7 @@ def main() -> None:
                      'TAGS': 'ts_apple_no_network_extension' if goos == 'darwin' else ''}
         if arch == 'arm':
             build_env['GOARM'] = '7'
-        command(['sh', './build_dist.sh', '-p=1', '-o', str(path), './cmd/' + name], build_env, timeout=900)
+        command(['sh', './build_dist.sh', '-p=1', '-buildvcs=true', '-ldflags', stamps, '-o', str(path), './cmd/' + name], build_env, timeout=900)
         info = '\n'.join(command(['go', 'version', '-m', str(path)], env).splitlines()[1:])
         # The CLI is an API client and need not link either crypto engine.
         # Every daemon must link both exact published modules.
@@ -129,7 +137,7 @@ def main() -> None:
         # Tailscale uses explicit linker stamps; generic Go VCS fields are not
         # emitted by every toolchain/worktree combination. Validate them when
         # present, and always check the actual linked Tailscale version bytes.
-        if ('vcs.revision=' in info and f'vcs.revision={commit}' not in info) or 'vcs.modified=true' in info:
+        if f'vcs.revision={commit}' not in info or 'vcs.modified=true' in info:
             raise RuntimeError(f'{filename}: incorrect VCS build metadata')
         if long_version.encode() not in path.read_bytes():
             raise RuntimeError(f'{filename}: missing linked Tailscale source version')

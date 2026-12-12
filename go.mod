@@ -7,7 +7,7 @@ require (
 	fyne.io/systray v1.12.2
 	github.com/AlekSi/pointer v1.2.0
 	github.com/Kodeworks/golang-image-ico v0.0.0-20141118225523-73f0f4cfade9
-	github.com/LiuTangLei/wireguard-go v0.0.38
+	github.com/LiuTangLei/wireguard-go v0.0.39
 	github.com/akutz/memconn v0.1.0
 	github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e
 	github.com/atotto/clipboard v0.1.4
@@ -564,6 +564,6 @@ tool (
 	github.com/stacklok/frizbee
 )
 
-replace github.com/quic-go/quic-go => github.com/LiuTangLei/quic-go v0.66.0-quic.1
+replace github.com/quic-go/quic-go => github.com/LiuTangLei/quic-go v0.66.0-quic.2
 
-replace github.com/refraction-networking/utls => github.com/LiuTangLei/utls v1.8.3-quic.1
+replace github.com/refraction-networking/utls => github.com/LiuTangLei/utls v1.8.3-quic.2
