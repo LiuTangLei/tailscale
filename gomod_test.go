@@ -25,7 +25,7 @@ func TestGoMod(t *testing.T) {
 	// unversioned modules, version-specific overrides and other replacements.
 	wantReplacements := map[module.Version]module.Version{
 		{Path: "github.com/quic-go/quic-go"}: {
-			Path: "github.com/LiuTangLei/quic-go", Version: "v0.65.0-quic.5",
+			Path: "github.com/LiuTangLei/quic-go", Version: "v0.65.0-quic.6",
 		},
 		{Path: "github.com/refraction-networking/utls"}: {
 			Path: "github.com/LiuTangLei/utls", Version: "v1.8.3-quic.2",

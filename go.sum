@@ -76,8 +76,8 @@ github.com/LiuTangLei/quic-go v0.65.0-quic.2 h1:FE1u6GItmHaDEpRc9Q7h5QUYDHKJPRi+
 github.com/LiuTangLei/quic-go v0.65.0-quic.2/go.mod h1:OUW5S5Qu4zqjFGFlPthYnILnS4Voqo83pZqiRmWCmmk=
 github.com/LiuTangLei/quic-go v0.65.0-quic.3 h1:7YEsh/rOai/WPdS1wtWmPxCSxagemuo3FbWRpxw65gA=
 github.com/LiuTangLei/quic-go v0.65.0-quic.3/go.mod h1:OUW5S5Qu4zqjFGFlPthYnILnS4Voqo83pZqiRmWCmmk=
-github.com/LiuTangLei/quic-go v0.65.0-quic.5 h1:9mmTuNMeGV6i3QinZR9JHkOY2f70+jHOpTdqbvclfik=
-github.com/LiuTangLei/quic-go v0.65.0-quic.5/go.mod h1:2kgj/oAGKDrOkqJMXBRAeNMOAfq+vqXdSCuzw5tQtRU=
+github.com/LiuTangLei/quic-go v0.65.0-quic.6 h1:Rw3s37kTvhQALn6C5iAjQYVwcsaljz7QTb3zij8JshA=
+github.com/LiuTangLei/quic-go v0.65.0-quic.6/go.mod h1:2kgj/oAGKDrOkqJMXBRAeNMOAfq+vqXdSCuzw5tQtRU=
 github.com/LiuTangLei/utls v1.8.3-quic.2 h1:rTRzRTs2V0OHO3Bky6SwLcie2O4Nrlw4qrThM96Wx4Y=
 github.com/LiuTangLei/utls v1.8.3-quic.2/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
 github.com/LiuTangLei/wireguard-go v0.0.34 h1:RCNbtJPuOAZu5K+M7Fpv/rLhA8FtSPm6sdq7++ZapnI=
