@@ -4,8 +4,6 @@
 package quicbind
 
 import (
-	"context"
-	"errors"
 	"net"
 	"sync"
 	"time"
@@ -125,42 +123,14 @@ func (c *bindPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 	}
 }
 func (c *bindPacketConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
-	return c.writeTo(nil, buf, addr)
-}
-
-func (c *bindPacketConn) writeTo(ctx context.Context, buf []byte, addr net.Addr) (int, error) {
-	select {
-	case <-c.done:
-		return 0, net.ErrClosed
-	default:
-	}
-	a, ok := addr.(*bindAddr)
-	if !ok || a == nil || a.ep == nil {
-		return 0, conn.ErrWrongEndpointType
-	}
-	c.deadlines.Lock()
-	deadline := c.timeWriteDeadline
-	c.deadlines.Unlock()
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		return 0, deadlineError{}
-	}
-	// Eight bytes of host headroom keep Geneve peer-relay encapsulation valid.
-	// Buffers are pooled; the host borrows them until Send returns.
-	packet := packetPool.Get().(*packetBuffer)
-	size := len(buf) + 8
-	if size > len(packet.small) {
-		releasePacket(packet)
-		return 0, errors.New("oversized outer QUIC packet")
-	}
-	packet.data = packet.small[:size]
-	copy(packet.data[8:], buf)
-	err := c.sendHost(ctx, [][]byte{packet.data}, a.ep)
-	releasePacket(packet)
+	buffers := outerBatchBuffers.Get().(*[maxOuterPacketBatch][]byte)
+	buffers[0] = buf
+	err := c.WritePacketBatch(buffers[:1], addr)
+	buffers[0] = nil
+	outerBatchBuffers.Put(buffers)
 	if err != nil {
 		return 0, err
 	}
-	c.g.b.counters.RawBytesSent.Add(uint64(len(buf)))
-	c.g.b.counters.RawSingleWrites.Add(1)
 	return len(buf), nil
 }
 
