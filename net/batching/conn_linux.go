@@ -73,7 +73,8 @@ type linuxBatchingConn struct {
 	// of read operations at the time of writing (2026-03-09), but it would be
 	// unidiomatic to push this responsibility onto callers.
 	readOpMu     sync.Mutex
-	rxqOverflows uint32 // kernel pumps a cumulative counter, which we track to push a clientmetric delta value
+	readMsgs     []ipv6.Message // scratch for the serialized reader
+	rxqOverflows uint32         // kernel pumps a cumulative counter, which we track to push a clientmetric delta value
 }
 
 func (c *linuxBatchingConn) ReadFromUDPAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
@@ -199,7 +200,13 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 				okToCoalesceWithSentinel {
 				// msgs[base].Buffers[0] is set to buff[i] when a new base is set.
 				// This appends a struct iovec element in the underlying struct msghdr (scatter-gather).
-				msgs[base].Buffers = append(msgs[base].Buffers, buff)
+				prev := msgs[base].Buffers
+				msgs[base].Buffers = append(prev, buff)
+				if cap(prev) == 1 {
+					// First growth detaches from the shared one-slot array.
+					// Its other slots keep this array alive across pool reuse.
+					prev[0] = nil
+				}
 				dgramCnt++
 				coalescedLen += msgLen
 				if msgLen < gsoSize {
@@ -232,8 +239,21 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 	return base + 1
 }
 
-// msgsBatch contains recyclable (via [linuxBatchingConn.msgsPool] elements
-// used across [linuxBatchingConn.ReadBatch] & [linuxBatchingConn.WriteBatchTo].
+// Allocate descriptor storage in three blocks. Limit each slice's capacity
+// so appending GSO fragments cannot overwrite the next message's storage.
+func makeMessages(count int) []ipv6.Message {
+	msgs := make([]ipv6.Message, count)
+	buffers := make([][]byte, count)
+	control := make([]byte, count*controlMessageSize)
+	for i := range msgs {
+		msgs[i].Buffers = buffers[i : i+1 : i+1]
+		start, end := i*controlMessageSize, (i+1)*controlMessageSize
+		msgs[i].OOB = control[start:end:end]
+	}
+	return msgs
+}
+
+// msgsBatch holds the pooled scratch for one writer.
 type msgsBatch struct {
 	msgs                []ipv6.Message
 	writeBatchToUDPAddr *net.UDPAddr
@@ -244,19 +264,11 @@ func (c *linuxBatchingConn) getMsgsBatch() *msgsBatch {
 	return batch
 }
 
-// putMsgsBatch resets each message in batch.msgs[:usedMsgs] for reuse, then
-// returns batch to its [sync.Pool].
-func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
-	// Clear references to previously used packet buffers, otherwise they
-	// may never be GC'd.
-	for i := range batch.msgs[:usedMsgs] {
-		clear((batch.msgs)[i].Buffers)
-		// Non-coalesced write paths access only batch.msgs[i].Buffers[0],
-		// but we append more during [linuxBatchingConn.coalesceMessages].
-		// Leave index zero accessible:
-		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers[:1], OOB: batch.msgs[i].OOB[:0]}
+func resetMessages(msgs []ipv6.Message) {
+	for i := range msgs {
+		clear(msgs[i].Buffers)
+		msgs[i] = ipv6.Message{Buffers: msgs[i].Buffers[:1], OOB: msgs[i].OOB[:0]}
 	}
-	c.msgsPool.Put(batch)
 }
 
 // appendSentinelTailBatchSizeThreshold represents the minimum batch size
@@ -282,29 +294,32 @@ const appendSentinelTailBatchSizeThreshold = 8
 
 func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
 	batch := c.getMsgsBatch()
-	usedMsgs := len(buffs)
-	defer c.putMsgsBatch(batch, usedMsgs)
+	var n int
+	defer func() {
+		// Reset only the descriptors filled by this write.
+		resetMessages(batch.msgs[:n])
+		c.msgsPool.Put(batch)
+	}()
+	ua := batch.writeBatchToUDPAddr
 	if addr.Addr().Is6() {
 		as16 := addr.Addr().As16()
-		copy(batch.writeBatchToUDPAddr.IP, as16[:])
-		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:16]
+		ua.IP = ua.IP[:16]
+		copy(ua.IP, as16[:])
 	} else {
 		as4 := addr.Addr().As4()
-		copy(batch.writeBatchToUDPAddr.IP, as4[:])
-		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:4]
+		ua.IP = ua.IP[:4]
+		copy(ua.IP, as4[:])
 	}
-	batch.writeBatchToUDPAddr.Port = int(addr.Port())
-	batch.writeBatchToUDPAddr.Zone = addr.Addr().Zone()
+	ua.Port = int(addr.Port())
+	ua.Zone = addr.Addr().Zone()
 	// Load the control knob once per write so a single call sees a consistent
 	// value even if the knob flips concurrently.
 	neverGSOEqualTail := c.neverGSOEqualTail != nil && c.neverGSOEqualTail.Load()
-	var (
-		n       int
-		retried bool
-	)
+	offload := c.txOffload.Load()
+	var retried bool
 retry:
-	if c.txOffload.Load() && (!neverGSOEqualTail || len(buffs) >= appendSentinelTailBatchSizeThreshold) {
-		n = c.coalesceMessages(batch.writeBatchToUDPAddr, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
+	if !retried && offload && (!neverGSOEqualTail || len(buffs) >= appendSentinelTailBatchSizeThreshold) {
+		n = c.coalesceMessages(ua, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
 	} else {
 		mutableOffset := offset // don't mutate offset across retries
 		vniIsSet := geneve.VNI.IsSet()
@@ -316,21 +331,26 @@ retry:
 				geneve.Encode(buffs[i])
 			}
 			batch.msgs[i].Buffers[0] = buffs[i][mutableOffset:]
-			batch.msgs[i].Addr = batch.writeBatchToUDPAddr
+			batch.msgs[i].Addr = ua
 			batch.msgs[i].OOB = batch.msgs[i].OOB[:0]
 		}
 		n = len(buffs)
 	}
 
-	err := c.writeBatch(batch.msgs[:n])
-	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
+	sent, err := c.writeBatch(batch.msgs[:n])
+	if err != nil && !retried && offload && neterror.ShouldDisableUDPGSO(err) {
 		c.txOffload.Store(false)
-		// Drop borrowed scatter-gather payloads before the non-GSO retry.
-		// putMsgsBatch can only clear the elements visible after truncation.
-		for i := range n {
-			clear(batch.msgs[i].Buffers[1:])
-			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
+		// sendmmsg can accept a prefix before the next call reports EIO.
+		// Retry only the original packets in the unaccepted suffix.
+		for _, msg := range batch.msgs[:sent] {
+			count := len(msg.Buffers)
+			if tail := msg.Buffers[count-1]; neverGSOEqualTail && len(tail) == 1 && &tail[0] == &neverGSOEqualTailSentinelPayload[0] {
+				count--
+			}
+			buffs = buffs[count:]
 		}
+		resetMessages(batch.msgs[:n])
+		n = 0
 		retried = true
 		goto retry
 	}
@@ -344,19 +364,20 @@ func (c *linuxBatchingConn) SyscallConn() (syscall.RawConn, error) {
 	return c.pc.SyscallConn()
 }
 
-func (c *linuxBatchingConn) writeBatch(msgs []ipv6.Message) error {
-	var head int
-	for {
-		n, err := c.xpc.WriteBatch(msgs[head:], 0)
-		if err != nil || n == len(msgs[head:]) {
-			// Returning the number of packets written would require
-			// unraveling individual msg len and gso size during a coalesced
-			// write. The top of the call stack disregards partial success,
-			// so keep this simple for now.
-			return err
+func (c *linuxBatchingConn) writeBatch(msgs []ipv6.Message) (sent int, err error) {
+	for sent < len(msgs) {
+		n, err := c.xpc.WriteBatch(msgs[sent:], 0)
+		if n > 0 {
+			sent += n
 		}
-		head += n
+		if err != nil {
+			return sent, err
+		}
+		if n <= 0 {
+			return sent, io.ErrShortWrite
+		}
 	}
+	return sent, nil
 }
 
 // getDataFromControl returns the data portion of the first control msg with
@@ -450,7 +471,6 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	}
 	c.readOpMu.Lock()
 	defer c.readOpMu.Unlock()
-	batch := c.getMsgsBatch()
 	recvmmsgSlotSize := groEnabledSlotSize
 	maxMsgsPerRecvmmsgSlot := udpGROCountMax
 	if !c.rxOffload {
@@ -460,25 +480,23 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	maxMsgCount := min(
 		len(slab)/recvmmsgSlotSize,          // how many slots fit in slab
 		len(packets)/maxMsgsPerRecvmmsgSlot, // how many datagrams fit in packets
-		len(batch.msgs),                     // how many [ipv6.Message] we have
+		MaximumWriteBatchSize,
 	)
-	defer c.putMsgsBatch(batch, maxMsgCount)
-	rem := slab
-	for i := range maxMsgCount {
-		end := recvmmsgSlotSize
-		if len(rem) < recvmmsgSlotSize {
-			end = len(rem)
-		}
-		batch.msgs[i].Buffers[0] = rem[:end]
-		batch.msgs[i].OOB = batch.msgs[i].OOB[:cap(batch.msgs[i].OOB)]
-		rem = rem[end:]
+	if cap(c.readMsgs) < maxMsgCount {
+		c.readMsgs = makeMessages(maxMsgCount)
 	}
-	n, err = c.xpc.ReadBatch(batch.msgs[:maxMsgCount], 0)
+	msgs := c.readMsgs[:maxMsgCount]
+	defer resetMessages(msgs)
+	for i := range msgs {
+		msgs[i].Buffers[0] = slab[i*recvmmsgSlotSize : (i+1)*recvmmsgSlotSize]
+		msgs[i].OOB = msgs[i].OOB[:cap(msgs[i].OOB)]
+	}
+	n, err = c.xpc.ReadBatch(msgs, 0)
 	if err != nil {
 		return 0, err
 	}
-	c.handleRXQOverflowCounter(batch.msgs[:n], err)
-	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload)
+	c.handleRXQOverflowCounter(msgs[:n], err)
+	return fillReceivedPackets(msgs[:n], recvmmsgSlotSize, packets, c.rxOffload)
 }
 
 func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload bool) (n int, err error) {
@@ -672,18 +690,9 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 		pc: uc,
 		msgsPool: sync.Pool{
 			New: func() any {
-				ua := &net.UDPAddr{
-					IP: make([]byte, 16),
-				}
-				msgs := make([]ipv6.Message, MaximumWriteBatchSize)
-				for i := range msgs {
-					msgs[i].Buffers = make([][]byte, 1)
-					msgs[i].Addr = ua
-					msgs[i].OOB = make([]byte, controlMessageSize)
-				}
 				return &msgsBatch{
-					writeBatchToUDPAddr: ua,
-					msgs:                msgs,
+					writeBatchToUDPAddr: &net.UDPAddr{IP: make([]byte, 16)},
+					msgs:                makeMessages(MaximumWriteBatchSize),
 				}
 			},
 		},

@@ -649,9 +649,10 @@ func Test_linuxBatchingConn_WriteBatchTo_setsZone(t *testing.T) {
 
 	dsts := []netip.AddrPort{
 		netip.MustParseAddrPort("[fe80::1%eth0]:41641"),
-		netip.MustParseAddrPort("[2001:db8::1]:41641"), // zone must be cleared
-		netip.MustParseAddrPort("[fe80::1%3]:41641"),   // numeric zone
-		netip.MustParseAddrPort("192.0.2.1:41641"),     // zone must be cleared
+		netip.MustParseAddrPort("[2001:db8::1]:41641"),    // zone must be cleared
+		netip.MustParseAddrPort("[fe80::1%3]:41641"),      // numeric zone
+		netip.MustParseAddrPort("192.0.2.1:41641"),        // zone must be cleared
+		netip.MustParseAddrPort("[2001:db8:10::5]:41641"), // grow the IPv4 slice before copying
 	}
 	// Send two messages to check that each gets the destination address.
 	buffs := [][]byte{make([]byte, 32), make([]byte, 32)}
@@ -863,4 +864,80 @@ func Test_linuxBatchingConn_handleRXQOverflowCounter(t *testing.T) {
 		NN:  len(control),
 	}}, nil)
 	c.Assert(conn.rxqOverflowsMetric.Value(), qt.Equals, int64(1+math.MaxUint32))
+}
+
+type partialBatchWriter struct {
+	fakeBatchWriter
+	calls      int
+	noProgress bool
+	retried    []byte
+}
+
+func (w *partialBatchWriter) WriteBatch(msgs []ipv6.Message, _ int) (int, error) {
+	w.calls++
+	switch w.calls {
+	case 1:
+		if w.noProgress {
+			return 0, nil
+		}
+		return 1, nil
+	case 2:
+		return 0, &os.SyscallError{Syscall: "sendmmsg", Err: unix.EIO}
+	}
+	for _, msg := range msgs {
+		for _, b := range msg.Buffers {
+			w.retried = append(w.retried, b[0])
+		}
+	}
+	return len(msgs), nil
+}
+
+func TestGSORetrySkipsAcceptedMessages(t *testing.T) {
+	for _, sentinel := range []bool{false, true} {
+		c := newLoopbackBatchConn(t, false)
+		w := new(partialBatchWriter)
+		c.xpc = w
+		c.txOffload.Store(true)
+		c.neverGSOEqualTail = new(atomic.Bool)
+		c.neverGSOEqualTail.Store(sentinel)
+		buffs := make([][]byte, 8)
+		for i := range buffs {
+			size := 32
+			if i >= 5 {
+				size = 64
+			}
+			buffs[i] = make([]byte, size)
+			buffs[i][0] = byte(i)
+		}
+		err := c.WriteBatchTo(buffs, netip.MustParseAddrPort("127.0.0.1:1"), packet.GeneveHeader{}, 0)
+		if e, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); !ok || e.RetryErr != nil || c.txOffload.Load() {
+			t.Fatalf("sentinel=%t: GSO disable: %v", sentinel, err)
+		}
+		if w.calls != 3 || len(w.retried) != 3 || w.retried[0] != 5 || w.retried[1] != 6 || w.retried[2] != 7 {
+			t.Fatalf("sentinel=%t: %d calls, retry %v, want [5 6 7]", sentinel, w.calls, w.retried)
+		}
+	}
+}
+
+func TestBatchZeroProgress(t *testing.T) {
+	w := &partialBatchWriter{noProgress: true}
+	c := &linuxBatchingConn{xpc: w}
+	if n, err := c.writeBatch(make([]ipv6.Message, 2)); n != 0 || !errors.Is(err, io.ErrShortWrite) || w.calls != 1 {
+		t.Fatalf("sent=%d, err=%v, writes=%d", n, err, w.calls)
+	}
+}
+
+func TestBatchScratchAfterCoalescing(t *testing.T) {
+	msgs := makeMessages(3)
+	original := msgs[0].Buffers
+	buffs := [][]byte{make([]byte, 32), make([]byte, 32), make([]byte, 64)}
+	c := new(linuxBatchingConn)
+	n := c.coalesceMessages(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, packet.GeneveHeader{}, buffs, msgs, 0, false)
+	if n != 2 || len(msgs[0].Buffers) != 2 || len(msgs[0].Buffers[1]) != 32 || len(msgs[1].Buffers[0]) != 64 {
+		t.Fatal("overlapping message slots")
+	}
+	resetMessages(msgs[:n])
+	if original[0] != nil || msgs[0].Buffers[0] != nil || msgs[1].Buffers[0] != nil {
+		t.Fatal("scratch retained payload after slice growth")
+	}
 }
