@@ -23,13 +23,35 @@ type localBindAddr struct{ port uint16 }
 func (a localBindAddr) Network() string { return "magicsock" }
 func (a localBindAddr) String() string  { return "magicsock" }
 
+// One shared host slab may contain multiple packets and is immediately
+// reused. Copy each encrypted datagram out of that slab once. The portable
+// QUIC reader can then exchange its unused receive storage for these bytes.
+const rawBufferSize = 1452 // quic-go protocol.MaxPacketBufferSize
+
 type rawPacket struct {
-	packet *packetBuffer
-	addr   *bindAddr
+	data []byte
+	addr *bindAddr
 }
+
+var rawPackets = sync.Pool{New: func() any { return &rawPacket{data: make([]byte, rawBufferSize)} }}
+
+func acquireRawPacket(data []byte, addr *bindAddr) *rawPacket {
+	p := rawPackets.Get().(*rawPacket)
+	p.data = append(p.data[:0], data...)
+	p.addr = addr
+	return p
+}
+
+func (p *rawPacket) release() {
+	p.addr = nil
+	if cap(p.data) == rawBufferSize {
+		rawPackets.Put(p)
+	}
+}
+
 type bindPacketConn struct {
 	g                               *generation
-	rx                              chan rawPacket
+	rx                              chan *rawPacket
 	done                            chan struct{}
 	once                            sync.Once
 	deadlines                       sync.Mutex
@@ -38,7 +60,7 @@ type bindPacketConn struct {
 }
 
 func newBindPacketConn(g *generation) *bindPacketConn {
-	return &bindPacketConn{g: g, rx: make(chan rawPacket, 2048), done: make(chan struct{}), changed: make(chan struct{})}
+	return &bindPacketConn{g: g, rx: make(chan *rawPacket, 2048), done: make(chan struct{}), changed: make(chan struct{})}
 }
 func (c *bindPacketConn) LocalAddr() net.Addr { return localBindAddr{c.g.port} }
 
@@ -68,11 +90,22 @@ func (c *bindPacketConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 func (c *bindPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
+	data, addr, err := c.readPacket(buf, false)
+	return len(data), addr, err
+}
+
+// ReadQUICPacket exchanges exclusive ownership on success only. ReadFrom
+// never exchanges or retains caller storage, even for an exact size match.
+func (c *bindPacketConn) ReadQUICPacket(buf []byte) ([]byte, net.Addr, error) {
+	return c.readPacket(buf, true)
+}
+
+func (c *bindPacketConn) readPacket(buf []byte, exchange bool) ([]byte, net.Addr, error) {
 	for {
 		// A ready queue must not win the select after Close has returned.
 		select {
 		case <-c.done:
-			return 0, nil, net.ErrClosed
+			return nil, nil, net.ErrClosed
 		default:
 		}
 		c.deadlines.Lock()
@@ -83,25 +116,25 @@ func (c *bindPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 		var timer *time.Timer
 		if !deadline.IsZero() {
 			if !time.Now().Before(deadline) {
-				return 0, nil, &net.OpError{Op: "read", Net: "magicsock", Err: deadlineError{}}
+				return nil, nil, &net.OpError{Op: "read", Net: "magicsock", Err: deadlineError{}}
 			}
 			timer = time.NewTimer(time.Until(deadline))
 			timeout = timer.C
 		}
-		var r rawPacket
+		var r *rawPacket
 		select {
 		case <-c.done:
 			if timer != nil {
 				timer.Stop()
 			}
-			return 0, nil, net.ErrClosed
+			return nil, nil, net.ErrClosed
 		case <-changed:
 			if timer != nil {
 				timer.Stop()
 			}
 			continue
 		case <-timeout:
-			return 0, nil, &net.OpError{Op: "read", Net: "magicsock", Err: deadlineError{}}
+			return nil, nil, &net.OpError{Op: "read", Net: "magicsock", Err: deadlineError{}}
 		case r = <-c.rx:
 		}
 		if timer != nil {
@@ -109,17 +142,22 @@ func (c *bindPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 		}
 		select {
 		case <-c.done:
-			releasePacket(r.packet)
-			return 0, nil, net.ErrClosed
+			r.release()
+			return nil, nil, net.ErrClosed
 		default:
 		}
-		if len(r.packet.data) > len(buf) {
-			releasePacket(r.packet)
+		if len(r.data) > len(buf) {
+			r.release()
 			continue
 		}
-		n := copy(buf, r.packet.data)
-		releasePacket(r.packet)
-		return n, r.addr, nil
+		addr := r.addr
+		if exchange && cap(buf) == cap(r.data) {
+			buf, r.data = r.data, buf
+		} else {
+			buf = buf[:copy(buf, r.data)]
+		}
+		r.release()
+		return buf, addr, nil
 	}
 }
 func (c *bindPacketConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
@@ -163,15 +201,15 @@ func (g *generation) readHost(fn conn.ReceiveFunc) {
 				g.b.counters.RawPacketsDropped.Add(1)
 				continue
 			}
-			packet := acquirePacket(data)
+			packet := acquireRawPacket(data, addresses.address(packets[i].Endpoint))
 			select {
-			case g.bridge.rx <- rawPacket{packet, addresses.address(packets[i].Endpoint)}:
+			case g.bridge.rx <- packet:
 				g.b.counters.RawBytesReceived.Add(uint64(len(data)))
 			case <-g.ctx.Done():
-				releasePacket(packet)
+				packet.release()
 				return
 			default:
-				releasePacket(packet)
+				packet.release()
 				g.b.counters.ReceiveQueueDrops.Add(1)
 			}
 		}

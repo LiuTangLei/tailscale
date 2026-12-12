@@ -79,7 +79,7 @@ func TestReadHostReusesAddressWithoutChangingEndpoint(t *testing.T) {
 func TestClosedPacketConnDoesNotDeliverQueuedData(t *testing.T) {
 	c := newBindPacketConn(&generation{})
 	for range 16 {
-		c.rx <- rawPacket{packet: acquirePacket([]byte{1}), addr: &bindAddr{ep: &endpoint{}}}
+		c.rx <- acquireRawPacket([]byte{1}, &bindAddr{ep: &endpoint{}})
 	}
 	c.Close()
 	for range 16 {
@@ -106,7 +106,7 @@ func TestBackendCloseDrainsRawReceiveQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 16 {
-		g.bridge.rx <- rawPacket{packet: acquirePacket([]byte{1}), addr: &bindAddr{ep: &endpoint{}}}
+		g.bridge.rx <- acquireRawPacket([]byte{1}, &bindAddr{ep: &endpoint{}})
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
@@ -172,5 +172,38 @@ func BenchmarkBindAddressWrapper(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestBridgeReadQUICPacketOwnership(t *testing.T) {
+	c := newBindPacketConn(&generation{})
+	defer c.Close()
+	addr := &bindAddr{ep: &endpoint{}}
+	msg := []byte("owned encrypted packet")
+	r := acquireRawPacket(msg, addr)
+	original := &r.data[0]
+	c.rx <- r
+	spare := make([]byte, rawBufferSize)
+	data, ep, err := c.ReadQUICPacket(spare)
+	if err != nil || ep != addr || !bytes.Equal(data, msg) || &data[0] != original {
+		t.Fatal("buffer or address was not transferred")
+	}
+	for i := range 32 {
+		c.rx <- acquireRawPacket([]byte{byte(i)}, addr)
+		buf := make([]byte, rawBufferSize)
+		n, _, err := c.ReadFrom(buf)
+		if err != nil || n != 1 || buf[0] != byte(i) {
+			t.Fatal("ReadFrom failed")
+		}
+		if !bytes.Equal(data, msg) {
+			t.Fatal("in-flight bytes were overwritten")
+		}
+	}
+	c.rx <- acquireRawPacket(make([]byte, rawBufferSize+1), addr)
+	c.rx <- acquireRawPacket(msg, addr)
+	small := make([]byte, 100)
+	got, _, err := c.ReadQUICPacket(small)
+	if err != nil || !bytes.Equal(got, msg) || &got[0] != &small[0] {
+		t.Fatal("mismatched capacity or oversized packet")
 	}
 }
