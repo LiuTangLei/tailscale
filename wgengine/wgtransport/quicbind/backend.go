@@ -72,6 +72,7 @@ type Counters struct {
 	ZeroRTTAccepted          atomic.Uint64
 	ZeroRTTRejected          atomic.Uint64
 	EarlyPacketsResent       atomic.Uint64 // first-flight packets sent again after a refused resumption
+	EarlyPacketsStale        atomic.Uint64 // refused-flight packets discarded across a lifecycle reset
 	ResumeAuthRejected       atomic.Uint64
 }
 
@@ -167,6 +168,7 @@ type peer struct {
 	session          *session
 	draining         *session // at most one authenticated crossed-dial loser
 	dialing          chan struct{}
+	dialCancel       context.CancelFunc // guarded by mu; cancels a provisional handshake on reset
 	disabled         atomic.Bool
 	retired          atomic.Bool   // actor was evicted; it can never be revived
 	epoch            atomic.Uint64 // changes on explicit reset/revocation, not ordinary reconnect
@@ -297,6 +299,12 @@ func (b *Backend) resetConnections(reason string) {
 	}
 }
 func (p *peer) publishState(state wgtransport.SessionState) {
+	p.publishStateFor(state, nil)
+}
+
+// An outgoing attempt may finish after a reset or an incoming connection
+// has taken over. Neither its initial nor its terminal event owns that state.
+func (p *peer) publishStateFor(state wgtransport.SessionState, attempt *lifecycleStamp) {
 	p.g.b.eventMu.Lock()
 	defer p.g.b.eventMu.Unlock()
 	if p.retired.Load() || p.g.ctx.Err() != nil || p.g.b.active.Load() != p.g {
@@ -304,7 +312,11 @@ func (p *peer) publishState(state wgtransport.SessionState) {
 	}
 	p.mu.Lock()
 	live := p.session != nil && p.session.q.Context().Err() == nil
+	stale := attempt != nil && (live || !p.stampCurrent(*attempt))
 	p.mu.Unlock()
+	if stale {
+		return
+	}
 	if live {
 		state = wgtransport.SessionEstablished
 	} else if state == wgtransport.SessionEstablished {
@@ -323,6 +335,11 @@ func (p *peer) resetSession(reason string, disable bool) {
 		p.disabled.Store(true)
 	}
 	p.epoch.Add(1) // queued packets belong to the pre-reset peer, even if re-added
+	dialing := p.dialCancel != nil
+	if dialing {
+		p.dialCancel()
+		p.dialCancel = nil
+	}
 	s, draining := p.session, p.draining
 	p.session, p.draining = nil, nil
 	p.mu.Unlock()
@@ -331,6 +348,8 @@ func (p *peer) resetSession(reason string, disable bool) {
 	}
 	if s != nil {
 		s.q.CloseWithError(0, reason)
+	}
+	if s != nil || dialing {
 		p.publishState(wgtransport.SessionExpired)
 	}
 }
@@ -873,7 +892,7 @@ func (p *peer) hasLiveSession() bool {
 	return p.session != nil && p.session.q.Context().Err() == nil
 }
 
-func (p *peer) getSessionContext(parent context.Context, replace *session) (*session, error) {
+func (p *peer) getSessionContext(parent context.Context, replace *session) (_ *session, retErr error) {
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
@@ -898,10 +917,25 @@ func (p *peer) getSessionContext(parent context.Context, replace *session) (*ses
 			return p.getSessionContext(parent, nil)
 		}
 	}
+	// Register cancellation and capture the generation in the same critical
+	// section. A reset must never miss an uninstalled candidate.
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	attempt := p.lifecycleStamp()
 	p.dialing = make(chan struct{})
-	wait := p.dialing
+	p.dialCancel = cancel
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); p.dialing = nil; close(wait); p.mu.Unlock() }()
+	stopOnRetire := context.AfterFunc(p.ctx, cancel)
+	defer func() {
+		stopOnRetire()
+		if retErr != nil && ctx.Err() != nil {
+			retErr = ctx.Err()
+		}
+		cancel()
+		p.mu.Lock()
+		close(p.dialing)
+		p.dialing, p.dialCancel = nil, nil
+		p.mu.Unlock()
+	}()
 	if !p.g.b.identityOK.Load() {
 		return nil, ErrIdentity
 	}
@@ -912,17 +946,19 @@ func (p *peer) getSessionContext(parent context.Context, replace *session) (*ses
 		return nil, ErrUnknownPeer
 	}
 	if replace == nil {
-		p.publishState(wgtransport.SessionHandshake)
+		p.publishStateFor(wgtransport.SessionHandshake, &attempt)
+		// Report failure before releasing other dialers. Refresh failures
+		// leave the working session and its host state intact.
+		defer func() {
+			if retErr != nil {
+				p.publishStateFor(wgtransport.SessionExpired, &attempt)
+			}
+		}()
 	}
 	var remote net.Addr = p.cfg.address
 	if p.g.bridge != nil {
 		remote = &bindAddr{ep: p.ep.Load().Endpoint}
 	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
-	stopOnRetire := context.AfterFunc(p.ctx, cancel)
-	defer stopOnRetire()
-	attempt := p.lifecycleStamp()
 	tlsConfig := p.g.b.tlsConfig(&p.cfg.key)
 	if p.cfg.http3URL != nil {
 		tlsConfig.ServerName = http3ClientHelloServerName(p.cfg.http3URL)
@@ -955,9 +991,6 @@ func (p *peer) getSessionContext(parent context.Context, replace *session) (*ses
 	setup.TLSMicros = time.Since(started).Microseconds()
 	if err != nil {
 		p.g.b.counters.HandshakeErrors.Add(1)
-		if replace == nil {
-			p.publishState(wgtransport.SessionExpired)
-		}
 		return nil, err
 	}
 	select {

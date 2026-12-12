@@ -421,3 +421,35 @@ func TestCapsulePreambleOrder(t *testing.T) {
 		t.Fatal("capsule after preamble was not delivered")
 	}
 }
+
+func TestRefusedFlightDoesNotCrossNetworkRebind(t *testing.T) {
+	pair, p, send, receive := resumablePair(t)
+	client, server := pair.backends[0], pair.backends[1]
+	server.tickets.Load().revoke([32]byte{})
+
+	// Keep the sender's lock until the refusal has been observed. This
+	// schedules a rebind between the refusal and the first replay attempt.
+	p.sendMu.Lock()
+	unlock := sync.OnceFunc(p.sendMu.Unlock)
+	defer unlock()
+	s, err := p.getSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := s.dgram.(*http3Channel)
+	if channel.confirmed == nil {
+		t.Fatal("expected an early tunnel")
+	}
+	channel.retainEarly([]byte("old 1"), []byte("old 2"))
+	waitFor(t, "expected a refused resumption", func() bool { return client.counters.ZeroRTTRejected.Load() == 1 })
+	client.NetworkChanged(true, true)
+	unlock()
+	waitFor(t, "stale flight was not discarded", func() bool { return client.counters.EarlyPacketsStale.Load() == 2 })
+	if client.counters.EarlyPacketsResent.Load() != 0 {
+		t.Fatal("old packets crossed a network reset")
+	}
+	send([]byte("after rebind"))
+	if got := string(receive()); got != "after rebind" {
+		t.Fatalf("first packet after rebind = %q", got)
+	}
+}

@@ -204,3 +204,34 @@ func TestGrowingReceivePreservesHeadroomAndGeneration(t *testing.T) {
 		t.Fatal("old receive function crossed generation boundary")
 	}
 }
+
+func TestMaintenanceDoesNotBlockOnBusyQueue(t *testing.T) {
+	g, _ := newActorTestGeneration(t)
+	g.b.timing = defaultSessionTiming()
+	busy, other := addTestActor(t, g, 1), addTestActor(t, g, 2)
+	busy.lastActivity.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+	// Keep the enqueue lock held as a full queue would, without relying on
+	// the timing of the enqueue timeout.
+	busy.queueMu.RLock()
+	done := make(chan struct{})
+	go func() {
+		g.maintainAt(time.Now())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		busy.queueMu.RUnlock()
+		<-done
+		t.Fatal("maintenance waited for an enqueue while holding the peer map lock")
+	}
+	found, err := g.peer(other.cfg.key, nil)
+	busy.queueMu.RUnlock()
+	if err != nil || found != other || busy.retired.Load() {
+		t.Fatal("busy queue interfered with another peer or was evicted during enqueue")
+	}
+	g.maintainAt(time.Now())
+	if !busy.retired.Load() {
+		t.Fatal("idle peer was not reclaimed once its queue became available")
+	}
+}
