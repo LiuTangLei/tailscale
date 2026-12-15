@@ -3813,10 +3813,20 @@ func (c *connBind) Close() error {
 	if c.closeDisco6 != nil {
 		c.closeDisco6.Close()
 	}
-	// Send an empty read result to unblock receiveDERP,
-	// which will then check connBind.Closed.
-	// connBind.Closed takes c.mu, but c.derpRecvCh is buffered.
-	c.derpRecvCh <- derpReadResult{}
+	// Discard a pending packet if the reader has already exited. The
+	// producer waits for its buffer before reading the next DERP packet.
+	select {
+	case dm := <-c.derpRecvCh:
+		dm.discard()
+	default:
+	}
+	// A new queued packet already wakes receiveDERP, which checks closed
+	// under c.mu. A canceled QUIC reader may have exited entirely, so
+	// never wait for it to free a queue slot while holding c.mu.
+	select {
+	case c.derpRecvCh <- derpReadResult{}:
+	default:
+	}
 	return nil
 }
 

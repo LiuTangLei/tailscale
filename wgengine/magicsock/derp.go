@@ -535,6 +535,13 @@ type derpReadResult struct {
 	copyBuf func(dst []byte) int
 }
 
+// discard releases the reader waiting for didCopy without retaining its packet.
+func (r derpReadResult) discard() {
+	if r.copyBuf != nil {
+		r.copyBuf(nil)
+	}
+}
+
 // runDerpReader runs in a goroutine for the life of a DERP
 // connection, handling received packets.
 func (c *Conn) runDerpReader(ctx context.Context, regionID tailcfg.DERPRegionID, dc *derphttp.Client, wg *syncs.WaitGroupChan, startGate <-chan struct{}) {
@@ -730,6 +737,7 @@ func (c *connBind) mkReceiveDERPFunc() conn.ReceiveFunc {
 func (c *connBind) receiveDERP(slab []byte, packets []conn.ReceivedPacket) (int, error) {
 	for dm := range c.derpRecvCh {
 		if c.isClosed() {
+			dm.discard()
 			break
 		}
 		n, ep := c.processDERPReadResult(dm, slab)
