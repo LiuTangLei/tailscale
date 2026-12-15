@@ -54,7 +54,7 @@ def digest(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--tag', default='v1.106.6')
+    p.add_argument('--tag', default='v1.106.6-fix.1')
     p.add_argument('--source-ref', help='local ref when the upstream version tag is already present')
     p.add_argument('--jobs', type=int, default=2)
     a = p.parse_args()
@@ -83,7 +83,8 @@ def main() -> None:
     if commit[:9] not in long_version or 'dirty' in long_version:
         raise RuntimeError('Tailscale linker version does not identify the clean source commit')
     short_version = a.tag.removeprefix('v')
-    if a.tag != 'v' + (root / 'VERSION.txt').read_text().strip():
+    base = 'v' + (root / 'VERSION.txt').read_text().strip()
+    if a.tag != base and (base, a.tag) != ('v1.106.6', 'v1.106.6-fix.1'):
         raise RuntimeError('release tag does not match VERSION.txt')
     long_version = f'{short_version}-t{commit[:9]}'
     stamps = (f'-X tailscale.com/version.longStamp={long_version} '
