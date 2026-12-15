@@ -20,10 +20,10 @@ WG = 'github.com/LiuTangLei/wireguard-go'
 WG_VERSION = 'v0.0.40'
 QUIC = 'github.com/quic-go/quic-go'
 QUIC_FORK = 'github.com/LiuTangLei/quic-go'
-QUIC_VERSION = 'v0.66.0-quic.3'
+QUIC_VERSION = 'v0.66.0'
 UTLS = 'github.com/refraction-networking/utls'
 UTLS_FORK = 'github.com/LiuTangLei/utls'
-UTLS_VERSION = 'v1.8.3-quic.2'
+UTLS_VERSION = 'v1.8.2-quic.2'
 PLATFORMS = ('linux/amd64', 'linux/arm64', 'linux/arm', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64')
 
 
@@ -54,7 +54,7 @@ def digest(path: Path) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
-    p.add_argument('--tag', default='v1.106.4-r4')
+    p.add_argument('--tag', default='v1.106.6')
     p.add_argument('--source-ref', help='local ref when the upstream version tag is already present')
     p.add_argument('--jobs', type=int, default=2)
     a = p.parse_args()
@@ -82,9 +82,8 @@ def main() -> None:
     long_version = version_vars.get('VERSION_LONG', '')
     if commit[:9] not in long_version or 'dirty' in long_version:
         raise RuntimeError('Tailscale linker version does not identify the clean source commit')
-    # The upstream version omits this fork's maintenance revision.
     short_version = a.tag.removeprefix('v')
-    if short_version.split('-')[0] != (root / 'VERSION.txt').read_text().strip():
+    if a.tag != 'v' + (root / 'VERSION.txt').read_text().strip():
         raise RuntimeError('release tag does not match VERSION.txt')
     long_version = f'{short_version}-t{commit[:9]}'
     stamps = (f'-X tailscale.com/version.longStamp={long_version} '
@@ -108,7 +107,7 @@ def main() -> None:
         'dependency_mode': 'published Go modules; no local paths or overlays',
         'dependencies': {
             WG: {'version': WG_VERSION, 'sum': selected[WG].get('Sum'), 'commit': 'f2495aa20a718a7c534cbca7bf2f13f2ae5b920c'},
-            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': '7f7a8af480823b3c17efb214dcbfb05c1b31c53c'},
+            QUIC_FORK: {'version': QUIC_VERSION, 'sum': replacement['Sum'], 'commit': 'd5e95d4c7c99c67a277db574e1825392dc34f901'},
             UTLS_FORK: {'version': UTLS_VERSION, 'sum': utls['Sum'], 'commit': '48ed6d4495e0c53525c0608fd0a5806352f4050c'},
         },
         'assets': [],
