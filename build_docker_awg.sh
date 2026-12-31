@@ -12,6 +12,8 @@
 #
 #  # override repo / tags / platform:
 #  REPOS=ltlei/tailscale-awg TAGS=v1.86.5 PLATFORM=linux/amd64 ./build_docker_awg.sh
+#  disable GHCR mirroring for a Docker Hub-only release:
+#  MIRROR_GHCR=false ./build_docker_awg.sh
 #
 
 set -eu
@@ -142,5 +144,16 @@ case "${TARGET}" in
     exit 1
     ;;
 esac
+
+# Mirror only the normal, complete published client release. A failed mirror
+# must be reported; the already-published Docker Hub image is not modified.
+if [ "${MIRROR_GHCR:-true}" = true ] && [ "$TARGET" = client ] &&
+    [ "$PUSH" = true ] && [ "$REPOS" = ltlei/tailscale-awg ] && [ -z "$PLATFORM" ]; then
+    if [ "$TAGS" = "v${VERSION_SHORT},v${VERSION_MINOR},latest" ]; then
+        ./scripts/mirror-docker-awg.sh "v${VERSION_SHORT}" "v${VERSION_MINOR}" latest
+    else
+        echo "Custom tag set: run scripts/mirror-docker-awg.sh explicitly after publishing."
+    fi
+fi
 
 echo "Done."
